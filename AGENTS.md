@@ -20,3 +20,17 @@ tox -e unit -- -k test_open_port   # one test; use -k, since tox always appends 
 ## Integration tests
 
 Order-dependent and needs built artifacts and a Juju model; run the whole file with the flow in [CONTRIBUTING.md](CONTRIBUTING.md#integration-tests).
+
+## Agent skills
+
+### Issue tracker
+
+Issues are tracked as local markdown files under `.scratch/`. See `docs/agents/issue-tracker.md`.
+
+### Triage labels
+
+Default vocabulary: `needs-triage`, `needs-info`, `ready-for-agent`, `ready-for-human`, `wontfix`, recorded as a `Status:` line in each issue file. See `docs/agents/triage-labels.md`.
+
+### Domain docs
+
+Single-context: `GLOSSARY.md` and `docs/adr/` at the repo root. See `docs/agents/domain.md`.
