@@ -1,6 +1,9 @@
 # Code editors/IDEs
 .vscode
 
+# AI harnesses
+opencode.jsonc
+
 # Python
 .venv
 __pycache__
