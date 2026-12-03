@@ -34,3 +34,6 @@ cover/
 *.rock
 *.charm
 build/
+
+# Miscellaneous
+.scratch/
