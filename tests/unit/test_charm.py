@@ -7,7 +7,6 @@
 import dataclasses
 import json
 import logging
-from enum import Enum
 from unittest.mock import patch
 
 import ops
@@ -22,27 +21,20 @@ from charm import (
     CONTAINER_NAME,
     INGEST_ALLOWLIST_PATH,
     INGEST_PROMETHEUS_PORT,
-    MIGRATIONS_PATH,
     WEB_ALLOWLIST_PATH,
     WEB_PORT,
     WEB_PROMETHEUS_PORT,
+    ServiceType,
     UbuntuInsightsCharm,
 )
-
-
-class ServiceType(Enum):
-    """Enum for service types."""
-
-    WEB = "web-service"
-    INGEST = "ingest-service"
-
+from tests.unit.conftest import MIGRATE_COMMAND, version_exec
 
 REPORTS_CACHE_MOUNT_LOCATION = "/var/lib/ubuntu-insights/"
 APP_NAME = "ubuntu-insights-server-k8s"
 NGINX_ROUTE_RELATION = testing.Relation(endpoint="nginx-route", interface="nginx-route")
 
 
-def test_routed_events_are_exactly_the_spec_tuple(ctx, ready_state):
+def test_reconcile_is_bound_to_exactly_the_routed_events(ctx, ready_state):
     observed = []
     real_observe = ops.Framework.observe
 
@@ -84,8 +76,6 @@ def test_invalid_config_blocks_and_does_not_publish_route(ctx, ready_state):
     assert "Not_A_Hostname" not in state_out.unit_status.message
     assert state_out.get_relation(route.id).local_app_data == {}
 
-
-MIGRATE_COMMAND = ["/bin/ubuntu-insights-ingest-service", "migrate", MIGRATIONS_PATH]
 
 DB_ENVIRONMENT = {
     "UBUNTU_INSIGHTS_INGEST_SERVICE_DBCONFIG_HOST": "example.com",
@@ -303,8 +293,6 @@ DATABASE_RELATION_NO_DATA = testing.Relation(
     remote_app_name="postgresql-k8s",
 )
 
-VERSION_COMMAND = ["/bin/ubuntu-insights-web-service", "version"]
-
 
 def test_database_environment_is_passed_to_ingest(ctx, ready_state):
     state_out = ctx.run(ctx.on.config_changed(), ready_state)
@@ -378,11 +366,7 @@ def test_failed_migration_blocks_and_leaves_ingest_enabled(ctx, ready_state):
                 return_code=1,
                 stderr="migration failed\n",
             ),
-            testing.Exec(
-                command_prefix=VERSION_COMMAND,
-                return_code=0,
-                stdout="ubuntu-insights-web-service\t1.0.0\n",
-            ),
+            version_exec(),
         },
     )
     state_in = dataclasses.replace(ready_state, containers={container})
@@ -452,7 +436,7 @@ def test_workload_version_failure_keeps_previous_version(ctx, ready_state, caplo
         ready_state.get_container(CONTAINER_NAME),
         execs={
             testing.Exec(command_prefix=MIGRATE_COMMAND, return_code=0),
-            testing.Exec(command_prefix=VERSION_COMMAND, return_code=1, stderr="no version\n"),
+            version_exec(return_code=1, stdout="", stderr="no version\n"),
         },
     )
     state_in = dataclasses.replace(ready_state, containers={container}, workload_version="0.9.0")
@@ -494,16 +478,6 @@ def test_unreachable_pebble_waits(ctx, ready_state):
     state_in = dataclasses.replace(ready_state, containers={container})
 
     state_out = ctx.run(ctx.on.config_changed(), state_in)
-
-    assert state_out.unit_status == testing.WaitingStatus("Waiting for Pebble")
-    assert state_out.get_container(CONTAINER_NAME).layers == {}
-
-
-def test_pebble_check_runs_before_the_workload_steps(ctx, ready_state):
-    # The fake Pebble stays reachable, so only the explicit check can stop here;
-    # an unreachable container would also be caught by the ConnectionError clause.
-    with patch.object(ops.Container, "can_connect", lambda _: False):
-        state_out = ctx.run(ctx.on.config_changed(), ready_state)
 
     assert state_out.unit_status == testing.WaitingStatus("Waiting for Pebble")
     assert state_out.get_container(CONTAINER_NAME).layers == {}

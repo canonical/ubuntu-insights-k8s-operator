@@ -1,4 +1,4 @@
-# Copyright 2025 Canonical Ltd.
+# Copyright 2026 Canonical Ltd.
 # See LICENSE file for licensing details.
 
 """Shared input-state fixtures for the unit tests."""
@@ -25,6 +25,19 @@ DATABASE_RELATION = testing.Relation(
 
 MIGRATE_COMMAND = ["/bin/ubuntu-insights-ingest-service", "migrate", MIGRATIONS_PATH]
 VERSION_COMMAND = ["/bin/ubuntu-insights-web-service", "version"]
+VERSION_OUTPUT = "ubuntu-insights-web-service\t1.0.0\n"
+
+
+def version_exec(
+    *, return_code: int = 0, stdout: str = VERSION_OUTPUT, stderr: str = ""
+) -> testing.Exec:
+    """Build the exec for the web service version command."""
+    return testing.Exec(
+        command_prefix=VERSION_COMMAND,
+        return_code=return_code,
+        stdout=stdout,
+        stderr=stderr,
+    )
 
 
 def _container(*execs: testing.Exec) -> testing.Container:
@@ -52,11 +65,7 @@ def ready_state(base_state):
         base_state.get_container(CONTAINER_NAME),
         execs={
             testing.Exec(command_prefix=MIGRATE_COMMAND, return_code=0),
-            testing.Exec(
-                command_prefix=VERSION_COMMAND,
-                return_code=0,
-                stdout="ubuntu-insights-web-service\t1.0.0\n",
-            ),
+            version_exec(),
         },
     )
     return dataclasses.replace(

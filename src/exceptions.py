@@ -1,4 +1,4 @@
-# Copyright 2025 Canonical Ltd.
+# Copyright 2026 Canonical Ltd.
 # See LICENSE file for licensing details.
 
 """Status exceptions used to stop reconcile and report the reason."""
@@ -13,7 +13,7 @@ class UbuntuInsightsStatusException(Exception):  # noqa: N818
     reconcile assigns to the unit.
     """
 
-    # Keep MediaWiki's comment: this signals early termination of reconcile, not an error.
+    # This signals early termination of reconcile, not an error.
     _status_class: type[ops.StatusBase] = ops.StatusBase
 
     def __init__(self, message: str):
