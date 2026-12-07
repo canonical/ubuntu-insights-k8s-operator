@@ -62,6 +62,13 @@ parts:
 
             craftctl default
 
+    # /usr/bin/sleep is used by the charm as a stand-in definition for the ingest service
+    # while it must not run. Slices cannot be listed next to the base-files package above.
+    ingest-placeholder:
+        plugin: nil
+        stage-slices:
+            - coreutils_delaying
+
     migrations:
         plugin: dump
         source: https://github.com/ubuntu/ubuntu-insights.git

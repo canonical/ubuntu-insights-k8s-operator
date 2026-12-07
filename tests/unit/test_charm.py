@@ -20,6 +20,7 @@ from ops import testing
 from charm import (
     CONTAINER_NAME,
     INGEST_ALLOWLIST_PATH,
+    INGEST_PLACEHOLDER_COMMAND,
     INGEST_PROMETHEUS_PORT,
     WEB_ALLOWLIST_PATH,
     WEB_PORT,
@@ -330,6 +331,30 @@ def test_ingest_is_stopped_without_database_relation(ctx, running_ingest_state):
         container.service_statuses[ServiceType.INGEST.value] == ops.pebble.ServiceStatus.INACTIVE
     )
     assert container.service_statuses[ServiceType.WEB.value] == ops.pebble.ServiceStatus.ACTIVE
+    # No database credentials remain in the plan.
+    ingest = container.plan.to_dict()["services"][ServiceType.INGEST.value]
+    assert "environment" not in ingest
+
+
+@pytest.mark.parametrize("debug", [False, True])
+def test_ingest_stand_in_does_not_depend_on_config(ctx, ready_state, debug):
+    """Pebble restarts a service whose definition changed, even to stop it.
+
+    Without a database the ingest service exits at once, so the definition used while it
+    should not run is a stand-in that always starts. It must be the same on every pass, or
+    a later change would restart it again. Its start is verified against a real Pebble
+    daemon; the test Harness never restarts changed services.
+    """
+    state_in = dataclasses.replace(ready_state, relations=set(), config={"debug": debug})
+
+    state_out = ctx.run(ctx.on.config_changed(), state_in)
+
+    ingest = state_out.get_container(CONTAINER_NAME).plan.to_dict()["services"][
+        ServiceType.INGEST.value
+    ]
+    assert ingest["command"] == INGEST_PLACEHOLDER_COMMAND
+    assert "environment" not in ingest
+    assert ingest["startup"] == "disabled"
 
 
 def test_ingest_is_stopped_when_database_is_not_ready(ctx, running_ingest_state):

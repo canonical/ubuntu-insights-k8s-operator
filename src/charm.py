@@ -44,6 +44,12 @@ WEB_PORT = 8080
 WEB_ALLOWLIST_PATH = "/etc/ubuntu-insights-service/web-allowlist.json"
 INGEST_ALLOWLIST_PATH = "/etc/ubuntu-insights-service/ingest-allowlist.json"
 
+# Pebble restarts a service whose definition changed, even when the change is there to stop
+# it, and the ingest service exits at once without its database. While ingest should not
+# run, its definition is therefore a stand-in that always starts, and the charm stops the
+# service after replanning.
+INGEST_PLACEHOLDER_COMMAND = "/bin/sleep infinity"
+
 WEB_PROMETHEUS_PORT = 2112
 INGEST_PROMETHEUS_PORT = 2113
 
@@ -280,6 +286,23 @@ class UbuntuInsightsCharm(ops.CharmBase):
             ]
         ).strip()
 
+        ingest_service: ops.pebble.ServiceDict
+        if ingest_environment is None:
+            ingest_service = {
+                "override": "replace",
+                "summary": "ingest service",
+                "command": INGEST_PLACEHOLDER_COMMAND,
+                "startup": "disabled",
+            }
+        else:
+            ingest_service = {
+                "override": "replace",
+                "summary": "ingest service",
+                "command": ingest_command,
+                "startup": "enabled",
+                "environment": ingest_environment,
+            }
+
         layer: ops.pebble.LayerDict = {
             "summary": f"{APP_NAME} layer",
             "description": "pebble config layer for Ubuntu Insights server services",
@@ -290,13 +313,7 @@ class UbuntuInsightsCharm(ops.CharmBase):
                     "command": web_command,
                     "startup": "enabled",
                 },
-                ServiceType.INGEST.value: {
-                    "override": "replace",
-                    "summary": "ingest service",
-                    "command": ingest_command,
-                    "startup": "enabled" if ingest_environment is not None else "disabled",
-                    "environment": ingest_environment or {},
-                },
+                ServiceType.INGEST.value: ingest_service,
             },
             "checks": {
                 "web-service-ready": {
