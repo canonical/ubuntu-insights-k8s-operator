@@ -1,0 +1,2 @@
+# Vendored agent skills: third-party templates, not charm code.
+disable=SC1087,SC2317
