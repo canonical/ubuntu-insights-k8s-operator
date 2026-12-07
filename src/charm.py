@@ -173,7 +173,8 @@ class UbuntuInsightsCharm(ops.CharmBase):
             self.unit.set_ports(WEB_PORT)
             config = load_charm_config(self)
             self._require_nginx_route(config)
-            # Steps 4 (storage) and 5 (Pebble) are added in ticket 25.
+            self._check_storage()
+            self._check_pebble()
             self._set_workload_version()
             self._write_allowlists(config)
             try:
@@ -201,6 +202,24 @@ class UbuntuInsightsCharm(ops.CharmBase):
 
         self.unit.status = ops.ActiveStatus()
         logger.info("Reconciliation process complete.")
+
+    def _check_storage(self) -> None:
+        """Raise a waiting status when the reports cache storage is not attached.
+
+        Raises:
+            UbuntuInsightsWaitingStatusException: If the storage is missing.
+        """
+        if not self.model.storages[REPORTS_CACHE_NAME]:
+            raise UbuntuInsightsWaitingStatusException("Waiting for reports-cache storage")
+
+    def _check_pebble(self) -> None:
+        """Raise a waiting status when Pebble is unreachable.
+
+        Raises:
+            UbuntuInsightsWaitingStatusException: If Pebble cannot be reached.
+        """
+        if not self.container.can_connect():
+            raise UbuntuInsightsWaitingStatusException("Waiting for Pebble")
 
     def _check_database(self) -> dict[str, str]:
         """Return the ingest database environment, or raise the matching status."""

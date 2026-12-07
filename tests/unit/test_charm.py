@@ -432,30 +432,34 @@ def test_relation_broken_stops_ingest_and_blocks(ctx, running_ingest_state):
     assert container.plan.services[ServiceType.WEB.value].startup == "enabled"
 
 
-def test_storage_attached():
-    ctx = testing.Context(UbuntuInsightsCharm)
-    storage = testing.Storage("reports-cache")
-    container = testing.Container(name=CONTAINER_NAME, can_connect=True)
+def test_no_storage_waits_and_adds_no_layer(ctx, ready_state):
+    state_in = dataclasses.replace(ready_state, storages=set())
 
-    state_in = testing.State(
-        containers={container},
-        storages={storage},
-        leader=True,
+    state_out = ctx.run(ctx.on.config_changed(), state_in)
+
+    container = state_out.get_container(CONTAINER_NAME)
+    assert state_out.unit_status == testing.WaitingStatus("Waiting for reports-cache storage")
+    assert container.layers == {}
+
+
+def test_unreachable_pebble_waits(ctx, ready_state):
+    container = dataclasses.replace(
+        ready_state.get_container(CONTAINER_NAME), can_connect=False
     )
+    state_in = dataclasses.replace(ready_state, containers={container})
 
-    state_out = ctx.run(ctx.on.storage_attached(storage), state_in)
+    state_out = ctx.run(ctx.on.config_changed(), state_in)
 
-    assert state_out.get_container(container.name).layers[container.name].services[
-        ServiceType.WEB.value
-    ].command == (
-        f"/bin/ubuntu-insights-web-service "
-        f"{WEB_ALLOWLIST_PATH} "
-        "--listen-port=8080 "
-        f"--reports-dir={REPORTS_CACHE_MOUNT_LOCATION} "
-        f"--metrics-port={WEB_PROMETHEUS_PORT} "
-        f"--json-logs "
-        "-v"
-    )
+    assert state_out.unit_status == testing.WaitingStatus("Waiting for Pebble")
+    assert state_out.get_container(CONTAINER_NAME).layers == {}
+
+
+def test_pebble_check_runs_before_the_workload_steps(ctx, ready_state):
+    with patch.object(ops.Container, "can_connect", lambda _: False):
+        state_out = ctx.run(ctx.on.config_changed(), ready_state)
+
+    assert state_out.unit_status == testing.WaitingStatus("Waiting for Pebble")
+    assert state_out.get_container(CONTAINER_NAME).layers == {}
 
 
 def test_ports_are_opened(ctx, ready_state):
