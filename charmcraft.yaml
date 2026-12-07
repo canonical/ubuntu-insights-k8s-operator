@@ -29,8 +29,6 @@ assumes:
 charm-libs:
   - lib: data_platform_libs.data_interfaces
     version: "0"
-  - lib: rolling_ops.rollingops
-    version: "0"
   - lib: grafana_k8s.grafana_dashboard
     version: "0"
   - lib: loki_k8s.loki_push_api
@@ -121,7 +119,3 @@ resources:
   ubuntu-insights-server-image:
     type: oci-image
     description: The Ubuntu Insights server services OCI image.
-
-peers:
-  restart:
-    interface: rolling_op

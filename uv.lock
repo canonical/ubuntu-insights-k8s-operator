@@ -1003,7 +1003,6 @@ dependencies = [
     { name = "cosl" },
     { name = "ops" },
     { name = "pydantic" },
-    { name = "requests" },
 ]
 
 [package.dev-dependencies]
@@ -1013,6 +1012,7 @@ test = [
     { name = "jubilant" },
     { name = "ops", extra = ["testing"] },
     { name = "pytest" },
+    { name = "requests" },
 ]
 
 [package.metadata]
@@ -1021,7 +1021,6 @@ requires-dist = [
     { name = "cosl", specifier = "==1.12.1" },
     { name = "ops", specifier = "==3.10.0" },
     { name = "pydantic", specifier = "==2.14.4" },
-    { name = "requests", specifier = "==2.34.2" },
 ]
 
 [package.metadata.requires-dev]
@@ -1030,6 +1029,7 @@ test = [
     { name = "jubilant", specifier = "==1.15.0" },
     { name = "ops", extras = ["testing"] },
     { name = "pytest" },
+    { name = "requests", specifier = "==2.34.2" },
 ]
 
 [[package]]

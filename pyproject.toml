@@ -6,7 +6,6 @@ requires-python = ">=3.10"
 # Required group: these are all dependencies required to run the charm.
 dependencies = [
     "ops==3.10.0",
-    "requests==2.34.2",
     "cosl==1.12.1",
     "pydantic==2.14.4",
     "charmlibs-pathops==1.4.1",
@@ -14,7 +13,7 @@ dependencies = [
 
 # Required group: these are all dependencies required to run all the charm's tests.
 [dependency-groups]
-test = ["ops[testing]", "jubilant==1.15.0", "pytest", "coverage[toml]"]
+test = ["ops[testing]", "jubilant==1.15.0", "pytest", "coverage[toml]", "requests==2.34.2"]
 
 [[tool.uv.index]]
 name = "pypi"
@@ -66,7 +65,6 @@ include = ["src/"]
 extraPaths = ["lib", "./src"]
 ignore = [
     "lib/charms/data_platform_libs/",
-    "lib/charms/rolling_ops/",
     "lib/charms/grafana_k8s/",
     "lib/charms/loki_k8s/",
     "lib/charms/prometheus_k8s/",
