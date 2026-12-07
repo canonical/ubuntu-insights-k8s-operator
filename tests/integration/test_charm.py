@@ -207,7 +207,7 @@ def test_config_changed(
     )
 
 
-def test_upgrade(
+def test_add_unit(
     app: str,
     juju: jubilant.Juju,
     charm_path: str,
