@@ -11,15 +11,10 @@ from enum import Enum
 
 import ops
 from charmlibs import pathops
-from charms.data_platform_libs.v0.data_interfaces import (
-    DatabaseCreatedEvent,
-    DatabaseEndpointsChangedEvent,
-)
 from charms.grafana_k8s.v0.grafana_dashboard import GrafanaDashboardProvider
 from charms.loki_k8s.v1.loki_push_api import LogForwarder
 from charms.nginx_ingress_integrator.v0.nginx_route import require_nginx_route
 from charms.prometheus_k8s.v0.prometheus_scrape import MetricsEndpointProvider
-from charms.rolling_ops.v0.rollingops import RollingOpsManager
 
 from exceptions import (
     CharmConfigInvalidError,
@@ -48,12 +43,12 @@ WEB_PORT = 8080
 
 WEB_ALLOWLIST_PATH = "/etc/ubuntu-insights-service/web-allowlist.json"
 INGEST_ALLOWLIST_PATH = "/etc/ubuntu-insights-service/ingest-allowlist.json"
-INGEST_DATABASE_NAME = "insights"
 
 WEB_PROMETHEUS_PORT = 2112
 INGEST_PROMETHEUS_PORT = 2113
 
 DATABASE_RELATION_NAME = "database"
+NGINX_ROUTE_RELATION_NAME = "nginx-route"
 
 MIGRATIONS_PATH = "/usr/share/insights/migrations"
 
@@ -88,46 +83,8 @@ class UbuntuInsightsCharm(ops.CharmBase):
         super().__init__(*args)
 
         self.container = self.unit.get_container(CONTAINER_NAME)
-
-        self.framework.observe(self.on.start, self._on_pebble_ready)
-        self.framework.observe(self.on.upgrade_charm, self._on_upgrade_charm)
-        self.framework.observe(self.on.leader_elected, self._on_leader_elected)
-        self.framework.observe(self.on.ubuntu_insights_server_pebble_ready, self._on_pebble_ready)
-        self.framework.observe(self.on.config_changed, self._on_config_changed)
-
-        self._init_relations()
-        self._init_events()
-        self._init_cos()
-
-        # Rolling restarts
-        self.restart_manager = RollingOpsManager(
-            charm=self, relation="restart", callback=self._on_restart
-        )
-
-    def _init_relations(self):
-        # The 'relation_name' comes from the 'charmcraft.yaml file'.
         self._database = DatabaseHandler(self, DATABASE_RELATION_NAME)
 
-    def _init_events(self):
-        self.framework.observe(
-            self._database.database.on.database_created, self._on_database_created
-        )
-        self.framework.observe(
-            self._database.database.on.endpoints_changed, self._on_database_endpoints_changed
-        )
-        self.framework.observe(
-            self.on[DATABASE_RELATION_NAME].relation_broken,
-            self._on_database_relation_broken,
-        )
-
-        self.framework.observe(
-            self.on.reports_cache_storage_attached, self._on_storage_state_changed
-        )
-        self.framework.observe(
-            self.on.reports_cache_storage_detaching, self._on_storage_state_changed
-        )
-
-    def _init_cos(self):
         self._logging = LogForwarder(self, relation_name="logging")
         self._metrics_endpoint = MetricsEndpointProvider(
             self,
@@ -148,27 +105,30 @@ class UbuntuInsightsCharm(ops.CharmBase):
             self, relation_name="grafana-dashboard"
         )
 
-    def _on_pebble_ready(self, event: ops.PebbleReadyEvent) -> None:
-        self._reconcile(event)
+        for event in (
+            self.on.config_changed,
+            self.on.upgrade_charm,
+            self.on.leader_elected,
+            self.on.start,
+            self.on.ubuntu_insights_server_pebble_ready,
+            self.on[DATABASE_RELATION_NAME].relation_changed,
+            self.on[DATABASE_RELATION_NAME].relation_broken,
+            self.on[NGINX_ROUTE_RELATION_NAME].relation_changed,
+            self.on.secret_changed,
+            self._database.database.on.database_created,
+            self._database.database.on.endpoints_changed,
+        ):
+            self.framework.observe(event, self._reconcile)
 
-    def _on_upgrade_charm(self, _: ops.EventBase) -> None:
-        """Handle charm upgrade events."""
-        assert type(self.restart_manager.name) is str
-        self.on[self.restart_manager.name].acquire_lock.emit()
-
-    def _on_leader_elected(self, event: ops.LeaderElectedEvent) -> None:
-        self._reconcile(event)
-
-    def _on_config_changed(self, event: ops.EventBase) -> None:
-        """Handle configuration changes."""
-        self._reconcile(event)
-
-    def _reconcile(self, _: ops.EventBase) -> None:
+    def _reconcile(self, _event: ops.EventBase) -> None:
         """Move the unit toward the desired workload state.
 
-        Steps 1-3, 6-9 and 10 of the spec. Storage and Pebble reachability checks
-        (steps 4 and 5) are added in ticket 25.
+        Args:
+            _event (ops.EventBase): The event that triggered the reconciliation.
         """
+        self.unit.status = ops.MaintenanceStatus("Reconciling charm state")
+        logger.info("Starting reconciliation due to event: %s", _event)
+
         try:
             self.unit.set_ports(WEB_PORT)
             config = load_charm_config(self)
@@ -362,20 +322,6 @@ class UbuntuInsightsCharm(ops.CharmBase):
         """Path to the reports cache directory, from the charm metadata."""
         return self.framework.meta.containers[CONTAINER_NAME].mounts[REPORTS_CACHE_NAME].location
 
-    def _on_database_created(self, event: DatabaseCreatedEvent) -> None:
-        self._reconcile(event)
-
-    def _on_database_endpoints_changed(self, event: DatabaseEndpointsChangedEvent) -> None:
-        self._reconcile(event)
-
-    def _on_database_relation_broken(self, event: ops.RelationBrokenEvent) -> None:
-        """Handle the database relation being broken."""
-        self._reconcile(event)
-
-    def _on_restart(self, event: ops.EventBase) -> None:
-        """Handle rolling restart requests."""
-        self._on_config_changed(event)
-
     def _require_nginx_route(self, config: CharmConfig) -> None:
         require_nginx_route(
             charm=self,
@@ -433,30 +379,6 @@ class UbuntuInsightsCharm(ops.CharmBase):
             source=json.dumps({"allowList": allowlist}, indent=2),
         )
         logger.info("Written allowlist config for %s service to %s", service_type.value, path)
-
-    def _on_storage_state_changed(self, event: ops.StorageEvent) -> None:
-        if self.report_cache_path:
-            self._on_config_changed(event)
-            return
-
-        # Storage is not available, stop the services.
-        logger.critical("Reports cache storage is not available, stopping workloads.")
-        self._stop_service(ServiceType.WEB)
-        self._stop_service(ServiceType.INGEST)
-
-    def _stop_service(self, service: ServiceType) -> None:
-        """Stop a service in the container."""
-        if (
-            self.container.can_connect()
-            and service.value in self.container.get_plan().services
-            and self.container.get_service(service.value).is_running()
-        ):
-            logger.info("Stopping %s service", service.value)
-
-            try:
-                self.container.stop(service.value)
-            except ops.pebble.APIError as e:
-                logger.error("Failed to stop %s service: %s", service.value, e)
 
 
 if __name__ == "__main__":

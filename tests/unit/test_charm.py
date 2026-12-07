@@ -12,6 +12,10 @@ from unittest.mock import patch
 
 import ops
 import pytest
+from charms.data_platform_libs.v0.data_interfaces import (
+    DatabaseCreatedEvent,
+    DatabaseEndpointsChangedEvent,
+)
 from ops import testing
 
 from charm import (
@@ -36,6 +40,34 @@ class ServiceType(Enum):
 REPORTS_CACHE_MOUNT_LOCATION = "/var/lib/ubuntu-insights/"
 APP_NAME = "ubuntu-insights-server-k8s"
 NGINX_ROUTE_RELATION = testing.Relation(endpoint="nginx-route", interface="nginx-route")
+
+
+def test_routed_events_are_exactly_the_spec_tuple(ctx, ready_state):
+    observed = []
+    real_observe = ops.Framework.observe
+
+    def recording_observe(framework, bound_event, observer):
+        if getattr(observer, "__func__", None) is UbuntuInsightsCharm._reconcile:
+            observed.append((bound_event.event_kind, bound_event.event_type))
+        real_observe(framework, bound_event, observer)
+
+    with patch.object(ops.Framework, "observe", recording_observe):
+        ctx.run(ctx.on.config_changed(), ready_state)
+
+    assert set(observed) == {
+        ("config_changed", ops.ConfigChangedEvent),
+        ("upgrade_charm", ops.UpgradeCharmEvent),
+        ("leader_elected", ops.LeaderElectedEvent),
+        ("start", ops.StartEvent),
+        ("ubuntu_insights_server_pebble_ready", ops.PebbleReadyEvent),
+        ("database_relation_changed", ops.RelationChangedEvent),
+        ("database_relation_broken", ops.RelationBrokenEvent),
+        ("nginx_route_relation_changed", ops.RelationChangedEvent),
+        ("secret_changed", ops.SecretChangedEvent),
+        ("database_created", DatabaseCreatedEvent),
+        ("endpoints_changed", DatabaseEndpointsChangedEvent),
+    }
+    assert len(observed) == 11
 
 
 def test_invalid_config_blocks_and_does_not_publish_route(ctx, ready_state):
@@ -383,6 +415,20 @@ def test_timed_out_migration_blocks(ctx, ready_state):
     )
 
 
+def test_pebble_connection_error_after_the_pebble_check_waits(ctx, ready_state):
+    real_exec = ops.Container.exec
+
+    def fake_exec(container, *args, **kwargs):
+        if args and args[0] == MIGRATE_COMMAND:
+            raise ops.pebble.ConnectionError("connection lost")
+        return real_exec(container, *args, **kwargs)
+
+    with patch.object(ops.Container, "exec", fake_exec):
+        state_out = ctx.run(ctx.on.config_changed(), ready_state)
+
+    assert state_out.unit_status == testing.WaitingStatus("Waiting for Pebble")
+
+
 def test_non_leader_never_runs_migrations(ctx, ready_state):
     state_in = dataclasses.replace(ready_state, leader=False)
 
@@ -429,6 +475,7 @@ def test_relation_broken_stops_ingest_and_blocks(ctx, running_ingest_state):
     assert (
         container.service_statuses[ServiceType.INGEST.value] == ops.pebble.ServiceStatus.INACTIVE
     )
+    assert container.service_statuses[ServiceType.WEB.value] == ops.pebble.ServiceStatus.ACTIVE
     assert container.plan.services[ServiceType.WEB.value].startup == "enabled"
 
 
@@ -443,9 +490,7 @@ def test_no_storage_waits_and_adds_no_layer(ctx, ready_state):
 
 
 def test_unreachable_pebble_waits(ctx, ready_state):
-    container = dataclasses.replace(
-        ready_state.get_container(CONTAINER_NAME), can_connect=False
-    )
+    container = dataclasses.replace(ready_state.get_container(CONTAINER_NAME), can_connect=False)
     state_in = dataclasses.replace(ready_state, containers={container})
 
     state_out = ctx.run(ctx.on.config_changed(), state_in)
@@ -455,11 +500,41 @@ def test_unreachable_pebble_waits(ctx, ready_state):
 
 
 def test_pebble_check_runs_before_the_workload_steps(ctx, ready_state):
+    # The fake Pebble stays reachable, so only the explicit check can stop here;
+    # an unreachable container would also be caught by the ConnectionError clause.
     with patch.object(ops.Container, "can_connect", lambda _: False):
         state_out = ctx.run(ctx.on.config_changed(), ready_state)
 
     assert state_out.unit_status == testing.WaitingStatus("Waiting for Pebble")
     assert state_out.get_container(CONTAINER_NAME).layers == {}
+
+
+def test_invalid_config_blocks_when_pebble_is_unreachable(ctx, ready_state):
+    container = dataclasses.replace(ready_state.get_container(CONTAINER_NAME), can_connect=False)
+    state_in = dataclasses.replace(
+        ready_state,
+        containers={container},
+        config={"external-hostname": "Not_A_Hostname"},
+    )
+
+    state_out = ctx.run(ctx.on.config_changed(), state_in)
+
+    assert state_out.unit_status == testing.BlockedStatus("Invalid config: external-hostname")
+
+
+def test_port_and_route_are_published_without_storage(ctx, ready_state):
+    route = NGINX_ROUTE_RELATION
+    state_in = dataclasses.replace(
+        ready_state,
+        storages=set(),
+        relations=ready_state.relations | {route},
+    )
+
+    state_out = ctx.run(ctx.on.config_changed(), state_in)
+
+    assert state_out.unit_status == testing.WaitingStatus("Waiting for reports-cache storage")
+    assert state_out.opened_ports == {testing.TCPPort(WEB_PORT)}
+    assert state_out.get_relation(route.id).local_app_data["service-name"] == APP_NAME
 
 
 def test_ports_are_opened(ctx, ready_state):
