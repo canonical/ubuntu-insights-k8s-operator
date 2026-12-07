@@ -11,11 +11,24 @@ dependencies = [
     "charmlibs-pathops==1.4.1",
 ]
 
-# Required group: these are all dependencies required to run all the charm's tests.
+# Required group: the tools each tox environment installs, and the test umbrella group.
 [dependency-groups]
-test = ["ops[testing]", "jubilant==1.15.0", "pytest", "coverage[toml]"]
-# Required group: everything the integration tests need, on top of the test group.
-integration = [{ include-group = "test" }, "requests==2.34.2"]
+fmt = ["ruff"]
+lint = ["ruff", "codespell"]
+unit = ["pytest", "coverage[toml]", "ops[testing]"]
+coverage-report = ["coverage[toml]"]
+static = ["pyright", "ops[testing]"]
+# Required group: everything the integration tests need.
+integration = ["pytest", "jubilant==1.15.0", "requests==2.34.2"]
+# Required group: everything needed for local development.
+test = [
+    { include-group = "fmt" },
+    { include-group = "lint" },
+    { include-group = "unit" },
+    { include-group = "coverage-report" },
+    { include-group = "static" },
+    { include-group = "integration" },
+]
 
 [[tool.uv.index]]
 name = "pypi"
