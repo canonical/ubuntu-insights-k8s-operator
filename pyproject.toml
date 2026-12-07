@@ -1,7 +1,7 @@
 [project]
 name = "ubuntu-insights-k8s-operator"
 dynamic = ["version"]
-requires-python = ">=3.10"
+requires-python = ">=3.12"
 
 # Required group: these are all dependencies required to run the charm.
 dependencies = [
@@ -19,7 +19,12 @@ unit = ["pytest", "coverage[toml]", "ops[testing]"]
 coverage-report = ["coverage[toml]"]
 static = ["pyright", "ops[testing]"]
 # Required group: everything the integration tests need.
-integration = ["pytest", "jubilant==1.15.0", "requests==2.34.2"]
+integration = [
+    "pytest",
+    "jubilant==1.15.0",
+    "requests==2.34.2",
+    "opcli @ git+https://github.com/canonical/charm-ci.git@v1.0.1",
+]
 # Required group: everything needed for local development.
 test = [
     { include-group = "fmt" },
