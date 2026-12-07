@@ -50,14 +50,6 @@ parts:
 config:
   options:
     # Web service configuration
-    web-port:
-      type: int
-      default: 8080
-      description: The port on which the web service will listen for HTTP requests.
-    web-host:
-      type: string
-      default: ""
-      description: The host on which the web service will listen for HTTP requests.
     web-apps:
       type: string
       default: "linux, windows, darwin, ubuntu_desktop_provision, ubuntu_release_upgrader, wsl_setup"

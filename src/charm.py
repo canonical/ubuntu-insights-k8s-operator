@@ -11,6 +11,7 @@ from enum import Enum
 
 import ops
 import requests
+from charmlibs import pathops
 from charms.data_platform_libs.v0.data_interfaces import (
     DatabaseCreatedEvent,
     DatabaseEndpointsChangedEvent,
@@ -21,7 +22,9 @@ from charms.nginx_ingress_integrator.v0.nginx_route import require_nginx_route
 from charms.prometheus_k8s.v0.prometheus_scrape import MetricsEndpointProvider
 from charms.rolling_ops.v0.rollingops import RollingOpsManager
 
+from exceptions import CharmConfigInvalidError
 from relations.database import DatabaseHandler
+from state import CharmConfig, load_charm_config
 
 logger = logging.getLogger(__name__)
 
@@ -37,6 +40,8 @@ APP_NAME = "ubuntu-insights"
 CONTAINER_NAME = "ubuntu-insights-server"
 REPORTS_CACHE_NAME = "reports-cache"
 
+WEB_PORT = 8080
+
 WEB_ALLOWLIST_PATH = "/etc/ubuntu-insights-service/web-allowlist.json"
 INGEST_ALLOWLIST_PATH = "/etc/ubuntu-insights-service/ingest-allowlist.json"
 INGEST_DATABASE_NAME = "insights"
@@ -48,7 +53,7 @@ DATABASE_RELATION_NAME = "database"
 
 MIGRATIONS_PATH = "/usr/share/insights/migrations"
 
-LEGACY_VERSIONS = {
+LEGACY_VERSIONS = (
     "18.04",
     "18.10",
     "20.04",
@@ -64,14 +69,11 @@ LEGACY_VERSIONS = {
     "25.04",
     "25.10",
     "26.04",
-}
+)
 
 
 class UbuntuInsightsCharm(ops.CharmBase):
     """Go Charm service."""
-
-    web_apps: list[str] = []
-    ingest_apps: list[str] = []
 
     def __init__(self, *args: typing.Any) -> None:
         """Initialize the instance.
@@ -102,8 +104,6 @@ class UbuntuInsightsCharm(ops.CharmBase):
     def _init_relations(self):
         # The 'relation_name' comes from the 'charmcraft.yaml file'.
         self._database = DatabaseHandler(self, DATABASE_RELATION_NAME)
-
-        self._require_nginx_route()
 
     def _init_events(self):
         self.framework.observe(
@@ -146,6 +146,12 @@ class UbuntuInsightsCharm(ops.CharmBase):
         )
 
     def _on_collect_status(self, event: ops.CollectStatusEvent) -> None:
+        try:
+            load_charm_config(self)
+        except CharmConfigInvalidError as e:
+            event.add_status(ops.BlockedStatus(str(e)))
+            return
+
         if not self.model.get_relation(DATABASE_RELATION_NAME):
             # We need the user to do 'juju integrate'.
             event.add_status(ops.BlockedStatus("Waiting for database relation"))
@@ -193,18 +199,15 @@ class UbuntuInsightsCharm(ops.CharmBase):
 
     def _on_config_changed(self, _: ops.EventBase) -> None:
         """Handle configuration changes."""
-        self.web_apps = [item.strip() for item in str(self.config["web-apps"]).split(",")]
-        self.ingest_apps = [item.strip() for item in str(self.config["ingest-apps"]).split(",")]
+        self.unit.set_ports(WEB_PORT)
+        try:
+            config = load_charm_config(self)
+        except CharmConfigInvalidError as e:
+            self.unit.status = ops.BlockedStatus(str(e))
+            return
 
-        # Write allowlist config files for web and ingest services.
-        self._render_allowlist(ServiceType.WEB)
-        self._render_allowlist(ServiceType.INGEST)
-
-        # Expose web service port
-        self.unit.set_ports(typing.cast(int, self.config["web-port"]))
-
-        # Update nginx route config
-        self._require_nginx_route()
+        self._require_nginx_route(config)
+        self._write_allowlists(config)
 
         # Restart the services to apply the new configurations.
         self._update_layer_and_replan()
@@ -276,63 +279,63 @@ class UbuntuInsightsCharm(ops.CharmBase):
 
         self.unit.set_workload_version(self.version)
 
-    def _require_nginx_route(self) -> None:
+    def _require_nginx_route(self, config: CharmConfig) -> None:
         require_nginx_route(
             charm=self,
-            service_hostname=str(self.config["external-hostname"]) or self.app.name,
+            service_hostname=config.external_hostname or self.app.name,
             service_name=self.app.name,
-            service_port=int(self.config["web-port"]),
+            service_port=WEB_PORT,
             max_body_size=1,
         )
 
-    def _render_allowlist(self, service_type: ServiceType) -> None:
-        """Write the allowlist configuration file for the specified service.
+    def _write_allowlists(self, config: CharmConfig) -> None:
+        """Write the allowlist files for the web and ingest services.
 
         Args:
-            service_type: ServiceType enum specifying which service config to write.
+            config: The validated charm configuration.
         """
-        if service_type == ServiceType.WEB:
-            config_path = WEB_ALLOWLIST_PATH
-            legacy = self.config["web-legacy"]
-            allowlist = self.web_apps
-        elif service_type == ServiceType.INGEST:
-            config_path = INGEST_ALLOWLIST_PATH
-            allowlist = self.ingest_apps
-            legacy = self.config["ingest-legacy"]
+        self._write_allowlist(
+            service_type=ServiceType.WEB,
+            path=WEB_ALLOWLIST_PATH,
+            apps=config.web_apps,
+            legacy=config.web_legacy,
+        )
+        self._write_allowlist(
+            service_type=ServiceType.INGEST,
+            path=INGEST_ALLOWLIST_PATH,
+            apps=config.ingest_apps,
+            legacy=config.ingest_legacy,
+        )
 
+    def _write_allowlist(
+        self,
+        service_type: ServiceType,
+        path: str,
+        apps: tuple[str, ...],
+        legacy: bool,
+    ) -> None:
+        """Write one service's allowlist file when its contents change.
+
+        Args:
+            service_type: ServiceType enum specifying which service to write.
+            path: The container path of the allowlist file.
+            apps: The configured applications.
+            legacy: Whether to append the legacy client versions.
+        """
+        allowlist = list(apps)
         if legacy:
-            allowlist = allowlist.copy()  # Make sure the original list is not modified
             allowlist.extend(
                 f"ubuntu-report/ubuntu/desktop/{version}" for version in LEGACY_VERSIONS
             )
+        allowlist = list(dict.fromkeys(allowlist))
+        if not allowlist:
+            logger.warning("The %s service allowlist is empty", service_type.value)
 
-        allowlist_data = {"allowList": allowlist}
-
-        try:
-            allowlist_json = json.dumps(allowlist_data, indent=2)
-            self.container.push(config_path, allowlist_json, make_dirs=True)
-            logger.info(
-                "Written allowlist config for %s service to %s", service_type.value, config_path
-            )
-        except (ops.pebble.APIError, ops.pebble.ConnectionError) as e:
-            logger.error("Failed to write config file %s: %s", config_path, e)
-
-    def _is_allowlist_rendered(self, service_type: ServiceType) -> bool:
-        """Check if the allowlist configuration is ready for the specified service.
-
-        Args:
-            service_type: ServiceType enum specifying which service to check.
-
-        Returns:
-            True if the allowlist configuration is ready, False otherwise.
-        """
-        match service_type:
-            case ServiceType.WEB:
-                config_path = WEB_ALLOWLIST_PATH
-            case ServiceType.INGEST:
-                config_path = INGEST_ALLOWLIST_PATH
-
-        return self.container.can_connect() and self.container.exists(config_path)
+        pathops.ensure_contents(
+            path=pathops.ContainerPath(path, container=self.container),
+            source=json.dumps({"allowList": allowlist}, indent=2),
+        )
+        logger.info("Written allowlist config for %s service to %s", service_type.value, path)
 
     def _on_storage_state_changed(self, event: ops.StorageEvent) -> None:
         if self.report_cache_path:
@@ -353,7 +356,7 @@ class UbuntuInsightsCharm(ops.CharmBase):
             [
                 "/bin/ubuntu-insights-web-service",
                 WEB_ALLOWLIST_PATH,
-                f"--listen-port={self.config['web-port']}",
+                f"--listen-port={WEB_PORT}",
                 f"--reports-dir={self.report_cache_path}",
                 f"--metrics-port={WEB_PROMETHEUS_PORT}",
                 "--json-logs",
@@ -374,20 +377,7 @@ class UbuntuInsightsCharm(ops.CharmBase):
 
         # If the reports cache path is unavailable, disable the web and ingest services.
         # If the database relation is not ready, disable the ingest service.
-        web_startup = ingest_startup = "enabled"
-
-        if not self._is_allowlist_rendered(ServiceType.WEB) or not self.report_cache_path:
-            web_startup = "disabled"
-            logger.warning("Web service allowlist has not been rendered, web service is disabled.")
-
-        if not self._is_allowlist_rendered(ServiceType.INGEST) or not self.report_cache_path:
-            ingest_startup = "disabled"
-            logger.warning(
-                "Ingest service allowlist has not been rendered, ingest service is disabled."
-            )
-
         if not self._database.is_relation_ready():
-            ingest_startup = "disabled"
             logger.warning("Database relation is not ready, ingest service is disabled.")
 
         web_startup = "enabled" if self.report_cache_path else "disabled"
@@ -419,7 +409,7 @@ class UbuntuInsightsCharm(ops.CharmBase):
                 "web-service-ready": {
                     "override": "replace",
                     "level": "ready",
-                    "http": {"url": f"http://localhost:{self.config['web-port']}/version"},
+                    "http": {"url": f"http://localhost:{WEB_PORT}/version"},
                 },
             },
         }
@@ -437,7 +427,7 @@ class UbuntuInsightsCharm(ops.CharmBase):
 
     def _request_version(self) -> str:
         """Fetch the version from the running workload using the API."""
-        resp = requests.get(f"http://localhost:{self.config['web-port']}/version", timeout=10)
+        resp = requests.get(f"http://localhost:{WEB_PORT}/version", timeout=10)
         return resp.json()["version"]
 
     def _execute_migrations(self) -> None:

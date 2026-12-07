@@ -34,7 +34,7 @@ def test_status_exception_sets_matching_status(exception_class, status_class):
 
 
 def test_charm_config_invalid_error_keeps_message():
-    message = "Invalid config: web-port, web-host"
+    message = "Invalid config: external-hostname"
 
     error = CharmConfigInvalidError(message)
 
