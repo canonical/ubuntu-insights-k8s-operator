@@ -2,11 +2,13 @@
 # See LICENSE file for licensing details.
 
 import contextlib
+from dataclasses import FrozenInstanceError
 from unittest.mock import MagicMock, PropertyMock, patch
 
+import pytest
 from ops.model import ModelError
 
-from database import DatabaseHandler, DBData
+from relations.database import DatabaseHandler, DBData
 
 
 def test_dbdata_defaults():
@@ -17,6 +19,13 @@ def test_dbdata_defaults():
     assert db.user == ""
     assert db.password == ""
     assert db.db_name == ""
+
+
+def test_dbdata_is_frozen():
+    """Test that DBData instances cannot be modified."""
+    db = DBData()
+    with pytest.raises(FrozenInstanceError):
+        db.host = "changed"
 
 
 def test_get_relation_data_no_relation():

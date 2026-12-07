@@ -21,7 +21,7 @@ from charms.nginx_ingress_integrator.v0.nginx_route import require_nginx_route
 from charms.prometheus_k8s.v0.prometheus_scrape import MetricsEndpointProvider
 from charms.rolling_ops.v0.rollingops import RollingOpsManager
 
-from database import DatabaseHandler
+from relations.database import DatabaseHandler
 
 logger = logging.getLogger(__name__)
 

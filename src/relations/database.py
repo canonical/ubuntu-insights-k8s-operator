@@ -4,7 +4,7 @@
 """Provides the DatabaseHandler class to handle database relation and state."""
 
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from charms.data_platform_libs.v0.data_interfaces import DatabaseRequires
 from ops import CharmBase, Object
@@ -14,14 +14,14 @@ DATABASE_NAME = "insights"
 logger = logging.getLogger(__name__)
 
 
-@dataclass
+@dataclass(frozen=True)
 class DBData:
     """Data class for database relation data."""
 
     host: str = ""
     port: str = ""
     user: str = ""
-    password: str = ""
+    password: str = field(default="", repr=False)
     db_name: str = ""
 
 
