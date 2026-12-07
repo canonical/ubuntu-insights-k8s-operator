@@ -11,6 +11,8 @@ header:
   paths:
     - "**"
   paths-ignore:
+    - ".agents/**"
+    - "AGENTS.md"
     - ".github/**"
     - "**/.gitkeep"
     - "**/*.cfg"
