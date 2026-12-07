@@ -10,7 +10,6 @@ import typing
 from enum import Enum
 
 import ops
-import requests
 from charmlibs import pathops
 from charms.data_platform_libs.v0.data_interfaces import (
     DatabaseCreatedEvent,
@@ -22,7 +21,12 @@ from charms.nginx_ingress_integrator.v0.nginx_route import require_nginx_route
 from charms.prometheus_k8s.v0.prometheus_scrape import MetricsEndpointProvider
 from charms.rolling_ops.v0.rollingops import RollingOpsManager
 
-from exceptions import CharmConfigInvalidError
+from exceptions import (
+    CharmConfigInvalidError,
+    UbuntuInsightsBlockedStatusException,
+    UbuntuInsightsStatusException,
+    UbuntuInsightsWaitingStatusException,
+)
 from relations.database import DatabaseHandler
 from state import CharmConfig, load_charm_config
 
@@ -90,7 +94,6 @@ class UbuntuInsightsCharm(ops.CharmBase):
         self.framework.observe(self.on.leader_elected, self._on_leader_elected)
         self.framework.observe(self.on.ubuntu_insights_server_pebble_ready, self._on_pebble_ready)
         self.framework.observe(self.on.config_changed, self._on_config_changed)
-        self.framework.observe(self.on.collect_unit_status, self._on_collect_status)
 
         self._init_relations()
         self._init_events()
@@ -145,84 +148,70 @@ class UbuntuInsightsCharm(ops.CharmBase):
             self, relation_name="grafana-dashboard"
         )
 
-    def _on_collect_status(self, event: ops.CollectStatusEvent) -> None:
-        try:
-            load_charm_config(self)
-        except CharmConfigInvalidError as e:
-            event.add_status(ops.BlockedStatus(str(e)))
-            return
-
-        if not self.model.get_relation(DATABASE_RELATION_NAME):
-            # We need the user to do 'juju integrate'.
-            event.add_status(ops.BlockedStatus("Waiting for database relation"))
-        elif not self._database.is_relation_ready():
-            # We need the charms to finish integrating.
-            event.add_status(ops.WaitingStatus("Waiting for database relation"))
-
-        container_meta = self.framework.meta.containers.get(CONTAINER_NAME, None)
-        if container_meta is None:
-            event.add_status(ops.BlockedStatus("Container metadata not found"))
-        elif (
-            REPORTS_CACHE_NAME not in container_meta.mounts
-            or not container_meta.mounts[REPORTS_CACHE_NAME].location
-        ):
-            event.add_status(ops.BlockedStatus("Waiting for reports cache storage mount"))
-
-        try:
-            web_status = self.container.get_service(ServiceType.WEB.value)
-            ingest_status = self.container.get_service(ServiceType.INGEST.value)
-        except (ops.pebble.APIError, ops.pebble.ConnectionError, ops.ModelError):
-            event.add_status(ops.MaintenanceStatus("Waiting for Pebble in workload container"))
-        else:
-            if not web_status.is_running():
-                event.add_status(ops.MaintenanceStatus("Waiting for the web service to start up"))
-
-            if not ingest_status.is_running():
-                event.add_status(
-                    ops.MaintenanceStatus("Waiting for the ingest service to start up")
-                )
-
-        event.add_status(ops.ActiveStatus())
-
     def _on_pebble_ready(self, event: ops.PebbleReadyEvent) -> None:
-        self._execute_migrations()
-        self._on_config_changed(event)
+        self._reconcile(event)
 
     def _on_upgrade_charm(self, _: ops.EventBase) -> None:
         """Handle charm upgrade events."""
         assert type(self.restart_manager.name) is str
         self.on[self.restart_manager.name].acquire_lock.emit()
 
-    def _on_leader_elected(self, _: ops.LeaderElectedEvent) -> None:
-        """Retry database migrations when this unit becomes leader."""
-        self._execute_migrations()
+    def _on_leader_elected(self, event: ops.LeaderElectedEvent) -> None:
+        self._reconcile(event)
 
-    def _on_config_changed(self, _: ops.EventBase) -> None:
+    def _on_config_changed(self, event: ops.EventBase) -> None:
         """Handle configuration changes."""
-        self.unit.set_ports(WEB_PORT)
+        self._reconcile(event)
+
+    def _reconcile(self, _: ops.EventBase) -> None:
+        """Move the unit toward the desired workload state.
+
+        Steps 1-3, 6-9 and 10 of the spec. Storage and Pebble reachability checks
+        (steps 4 and 5) are added in ticket 25.
+        """
         try:
+            self.unit.set_ports(WEB_PORT)
             config = load_charm_config(self)
+            self._require_nginx_route(config)
+            # Steps 4 (storage) and 5 (Pebble) are added in ticket 25.
+            self._set_workload_version()
+            self._write_allowlists(config)
+            try:
+                db_environment = self._check_database()
+            except UbuntuInsightsStatusException:
+                self._apply_layer(config, ingest_environment=None)
+                raise
+            self._apply_layer(config, ingest_environment=db_environment)
+            if self.unit.is_leader():
+                self._run_migrations(db_environment)
+        except UbuntuInsightsStatusException as e:
+            logger.info("Reconciliation process terminated early, status exception raised: %s", e)
+            self.unit.status = e.status
+            return
         except CharmConfigInvalidError as e:
+            logger.info(
+                "Reconciliation process terminated early, invalid charm configuration: %s", e
+            )
             self.unit.status = ops.BlockedStatus(str(e))
             return
+        except ops.pebble.ConnectionError as e:
+            logger.info("Reconciliation process stopped early, Pebble unreachable: %s", e)
+            self.unit.status = ops.WaitingStatus("Waiting for Pebble")
+            return
 
-        self._require_nginx_route(config)
-        self._write_allowlists(config)
+        self.unit.status = ops.ActiveStatus()
+        logger.info("Reconciliation process complete.")
 
-        # Restart the services to apply the new configurations.
-        self._update_layer_and_replan()
-
-    @property
-    def ingest_environment(self) -> dict[str, str]:
-        """Environment variables for the ingest service."""
-        key_prefix = "UBUNTU_INSIGHTS_INGEST_SERVICE_"
-        if not self._database.is_relation_ready():
-            return {}
+    def _check_database(self) -> dict[str, str]:
+        """Return the ingest database environment, or raise the matching status."""
+        if self.model.get_relation(DATABASE_RELATION_NAME) is None:
+            raise UbuntuInsightsBlockedStatusException("Missing database relation")
 
         db_data = self._database.get_relation_data()
-        if not db_data:
-            return {}
+        if not db_data.host:
+            raise UbuntuInsightsWaitingStatusException("Waiting for database")
 
+        key_prefix = "UBUNTU_INSIGHTS_INGEST_SERVICE_"
         return {
             f"{key_prefix}DBCONFIG_HOST": db_data.host,
             f"{key_prefix}DBCONFIG_PORT": db_data.port,
@@ -231,53 +220,142 @@ class UbuntuInsightsCharm(ops.CharmBase):
             f"{key_prefix}DBCONFIG_DBNAME": db_data.db_name,
         }
 
+    def _run_migrations(self, db_environment: dict[str, str]) -> None:
+        """Run the database migrations on the leader.
+
+        Args:
+            db_environment: The database environment for the ingest service.
+
+        Raises:
+            UbuntuInsightsBlockedStatusException: If the migration fails or times out.
+        """
+        logger.info("Running database migrations")
+        try:
+            process = self.container.exec(
+                ["/bin/ubuntu-insights-ingest-service", "migrate", MIGRATIONS_PATH],
+                environment=db_environment,
+                timeout=120,
+            )
+            stdout, _ = process.wait_output()
+        except ops.pebble.ExecError as e:
+            logger.error("Database migration failed with exit code %d", e.exit_code)
+            for line in (e.stderr or "").splitlines():
+                logger.error("%s", line)
+            raise UbuntuInsightsBlockedStatusException(
+                "Database migration failed, see debug-log"
+            ) from e
+        except ops.pebble.TimeoutError as e:
+            logger.error("Database migration timed out")
+            raise UbuntuInsightsBlockedStatusException(
+                "Database migration failed, see debug-log"
+            ) from e
+
+        for line in stdout.splitlines():
+            logger.info("%s", line)
+        logger.info("Database migrations completed")
+
+    def _set_workload_version(self) -> None:
+        """Read the workload version from the web service binary."""
+        try:
+            stdout, _ = self.container.exec(
+                ["/bin/ubuntu-insights-web-service", "version"], timeout=10
+            ).wait_output()
+        except ops.pebble.Error as e:
+            logger.warning("Unable to read the workload version: %s", e)
+            return
+
+        _, _, version = stdout.partition("\t")
+        version = version.strip()
+        if not version:
+            logger.warning("Unable to parse the workload version from %r", stdout)
+            return
+        self.unit.set_workload_version(version)
+
+    def _apply_layer(self, config: CharmConfig, ingest_environment: dict[str, str] | None) -> None:
+        """Apply the Pebble layer and converge the services to its desired run state.
+
+        Args:
+            config: The validated charm configuration.
+            ingest_environment: The ingest environment, or None when ingest is disabled.
+        """
+        debug = "-vv" if config.debug else "-v"
+        web_command = " ".join(
+            [
+                "/bin/ubuntu-insights-web-service",
+                WEB_ALLOWLIST_PATH,
+                f"--listen-port={WEB_PORT}",
+                f"--reports-dir={self.report_cache_path}",
+                f"--metrics-port={WEB_PROMETHEUS_PORT}",
+                "--json-logs",
+                debug,
+            ]
+        ).strip()
+        ingest_command = " ".join(
+            [
+                "/bin/ubuntu-insights-ingest-service",
+                INGEST_ALLOWLIST_PATH,
+                f"--reports-dir={self.report_cache_path}",
+                f"--metrics-port={INGEST_PROMETHEUS_PORT}",
+                "--json-logs",
+                debug,
+            ]
+        ).strip()
+
+        layer: ops.pebble.LayerDict = {
+            "summary": f"{APP_NAME} layer",
+            "description": "pebble config layer for Ubuntu Insights server services",
+            "services": {
+                ServiceType.WEB.value: {
+                    "override": "replace",
+                    "summary": "web service",
+                    "command": web_command,
+                    "startup": "enabled",
+                },
+                ServiceType.INGEST.value: {
+                    "override": "replace",
+                    "summary": "ingest service",
+                    "command": ingest_command,
+                    "startup": "enabled" if ingest_environment is not None else "disabled",
+                    "environment": ingest_environment or {},
+                },
+            },
+            "checks": {
+                "web-service-ready": {
+                    "override": "replace",
+                    "level": "ready",
+                    "http": {"url": f"http://localhost:{WEB_PORT}/version"},
+                },
+            },
+        }
+
+        self.container.add_layer(self.container.name, layer, combine=True)
+        self.container.replan()
+        if ingest_environment is None:
+            plan = self.container.get_plan().services
+            if (
+                ServiceType.INGEST.value in plan
+                and self.container.get_service(ServiceType.INGEST.value).is_running()
+            ):
+                self.container.stop(ServiceType.INGEST.value)
+
     @property
     def report_cache_path(self) -> str:
-        """Path to the reports cache directory.
+        """Path to the reports cache directory, from the charm metadata."""
+        return self.framework.meta.containers[CONTAINER_NAME].mounts[REPORTS_CACHE_NAME].location
 
-        If the reports cache mount or container metadata is not found,
-        an error is logged and an empty string is returned.
-        """
-        container_meta = self.framework.meta.containers.get(CONTAINER_NAME, None)
-        if container_meta is None:
-            logger.error("Failed to get container metadata for %s", CONTAINER_NAME)
-            return ""
+    def _on_database_created(self, event: DatabaseCreatedEvent) -> None:
+        self._reconcile(event)
 
-        if REPORTS_CACHE_NAME not in container_meta.mounts:
-            logger.error("Mount '%s' not found in container metadata", REPORTS_CACHE_NAME)
-            return ""
+    def _on_database_endpoints_changed(self, event: DatabaseEndpointsChangedEvent) -> None:
+        self._reconcile(event)
 
-        return container_meta.mounts[REPORTS_CACHE_NAME].location
-
-    def _on_database_created(self, _: DatabaseCreatedEvent) -> None:
-        self._execute_migrations()
-        self._update_layer_and_replan()
-
-    def _on_database_endpoints_changed(self, _: DatabaseEndpointsChangedEvent) -> None:
-        self._execute_migrations()
-        self._update_layer_and_replan()
-
-    def _on_database_relation_broken(self, _: ops.RelationBrokenEvent) -> None:
+    def _on_database_relation_broken(self, event: ops.RelationBrokenEvent) -> None:
         """Handle the database relation being broken."""
-        self._stop_service(ServiceType.INGEST)
+        self._reconcile(event)
 
     def _on_restart(self, event: ops.EventBase) -> None:
         """Handle rolling restart requests."""
         self._on_config_changed(event)
-
-    def _update_layer_and_replan(self) -> None:
-        ops.MaintenanceStatus("Assembling Pebble layers")
-        try:
-            self.container.add_layer(self.container.name, self._pebble_layer, combine=True)
-            logger.info(f"Added updated layer '{self.container.name}' to Pebble plan.")
-
-            self.container.pebble.replan_services()
-            logger.info(f"Replanned Pebble container '{self.container.name}'.")
-        except (ops.pebble.APIError, ops.pebble.ConnectionError) as e:
-            logger.info("Unable to connect to Pebble: %s", e)
-            return
-
-        self.unit.set_workload_version(self.version)
 
     def _require_nginx_route(self, config: CharmConfig) -> None:
         require_nginx_route(
@@ -346,119 +424,6 @@ class UbuntuInsightsCharm(ops.CharmBase):
         logger.critical("Reports cache storage is not available, stopping workloads.")
         self._stop_service(ServiceType.WEB)
         self._stop_service(ServiceType.INGEST)
-
-    @property
-    def _pebble_layer(self) -> ops.pebble.Layer:
-        """Pebble layer for the web service."""
-        debug = "-vv" if self.config["debug"] else "-v"
-
-        web_command = " ".join(
-            [
-                "/bin/ubuntu-insights-web-service",
-                WEB_ALLOWLIST_PATH,
-                f"--listen-port={WEB_PORT}",
-                f"--reports-dir={self.report_cache_path}",
-                f"--metrics-port={WEB_PROMETHEUS_PORT}",
-                "--json-logs",
-                debug,
-            ]
-        ).strip()
-
-        ingest_command = " ".join(
-            [
-                "/bin/ubuntu-insights-ingest-service",
-                INGEST_ALLOWLIST_PATH,
-                f"--reports-dir={self.report_cache_path}",
-                f"--metrics-port={INGEST_PROMETHEUS_PORT}",
-                "--json-logs",
-                debug,
-            ]
-        ).strip()
-
-        # If the reports cache path is unavailable, disable the web and ingest services.
-        # If the database relation is not ready, disable the ingest service.
-        if not self._database.is_relation_ready():
-            logger.warning("Database relation is not ready, ingest service is disabled.")
-
-        web_startup = "enabled" if self.report_cache_path else "disabled"
-        ingest_startup = (
-            "enabled"
-            if self.report_cache_path and self._database.is_relation_ready()
-            else "disabled"
-        )
-
-        pebble_layer: ops.pebble.LayerDict = {
-            "summary": f"{APP_NAME} layer",
-            "description": "pebble config layer for Ubuntu Insights server services",
-            "services": {
-                ServiceType.WEB.value: {
-                    "override": "replace",
-                    "summary": "web service",
-                    "command": web_command,
-                    "startup": web_startup,
-                },
-                ServiceType.INGEST.value: {
-                    "override": "replace",
-                    "summary": "ingest service",
-                    "command": ingest_command,
-                    "startup": ingest_startup,
-                    "environment": self.ingest_environment,
-                },
-            },
-            "checks": {
-                "web-service-ready": {
-                    "override": "replace",
-                    "level": "ready",
-                    "http": {"url": f"http://localhost:{WEB_PORT}/version"},
-                },
-            },
-        }
-        return ops.pebble.Layer(pebble_layer)
-
-    @property
-    def version(self) -> str:
-        """Return the current workload version via the web-service version endpoint."""
-        try:
-            if self.container.get_services(ServiceType.WEB.value):
-                return self._request_version()
-        except Exception as e:
-            logger.warning("Unable to get version from web service API: %s", str(e), exc_info=True)
-        return ""
-
-    def _request_version(self) -> str:
-        """Fetch the version from the running workload using the API."""
-        resp = requests.get(f"http://localhost:{WEB_PORT}/version", timeout=10)
-        return resp.json()["version"]
-
-    def _execute_migrations(self) -> None:
-        """Run database migrations."""
-        if not self.unit.is_leader():
-            logger.debug("Skipping non-leader database migration: %s", self.unit.name)
-            return
-
-        if not self._database.is_relation_ready() or not self.container.can_connect():
-            logger.info("Not ready to execute migrations.")
-            return
-
-        self.unit.status = ops.MaintenanceStatus("Running database migrations")
-        try:
-            process = self.container.exec(
-                ["/bin/ubuntu-insights-ingest-service", "migrate", MIGRATIONS_PATH],
-                environment=self.ingest_environment,
-                timeout=120,
-            )
-            stdout, _ = process.wait_output()
-            logger.info(stdout)
-        except ops.pebble.ExecError as e:
-            logger.exception(
-                "Failed to run database migrations, exited with code. %d. Stderr:", e.exit_code
-            )
-            if not e.stderr:
-                return
-
-            for line in e.stderr.splitlines():
-                logger.exception("    %s", line)
-            return
 
     def _stop_service(self, service: ServiceType) -> None:
         """Stop a service in the container."""

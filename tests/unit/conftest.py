@@ -5,6 +5,7 @@
 
 import dataclasses
 
+import ops
 import pytest
 from ops import testing
 
@@ -64,3 +65,12 @@ def ready_state(base_state):
         relations={DATABASE_RELATION},
         leader=True,
     )
+
+
+@pytest.fixture
+def running_ingest_state(ready_state):
+    container = dataclasses.replace(
+        ready_state.get_container(CONTAINER_NAME),
+        service_statuses={"ingest-service": ops.pebble.ServiceStatus.ACTIVE},
+    )
+    return dataclasses.replace(ready_state, containers={container})

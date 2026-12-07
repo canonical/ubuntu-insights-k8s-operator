@@ -6,6 +6,7 @@
 
 import dataclasses
 import json
+import logging
 from enum import Enum
 from unittest.mock import patch
 
@@ -17,6 +18,7 @@ from charm import (
     CONTAINER_NAME,
     INGEST_ALLOWLIST_PATH,
     INGEST_PROMETHEUS_PORT,
+    MIGRATIONS_PATH,
     WEB_ALLOWLIST_PATH,
     WEB_PORT,
     WEB_PROMETHEUS_PORT,
@@ -51,59 +53,63 @@ def test_invalid_config_blocks_and_does_not_publish_route(ctx, ready_state):
     assert state_out.get_relation(route.id).local_app_data == {}
 
 
-def test_leader_elected_triggers_migrations():
-    ctx = testing.Context(UbuntuInsightsCharm)
-    container = testing.Container(name=CONTAINER_NAME)
-    restart_relation = testing.PeerRelation(endpoint="restart")
+MIGRATE_COMMAND = ["/bin/ubuntu-insights-ingest-service", "migrate", MIGRATIONS_PATH]
 
-    with patch.object(UbuntuInsightsCharm, "_execute_migrations") as execute_migrations:
-        ctx.run(
-            ctx.on.leader_elected(),
-            testing.State(containers={container}, relations={restart_relation}, leader=True),
-        )
+DB_ENVIRONMENT = {
+    "UBUNTU_INSIGHTS_INGEST_SERVICE_DBCONFIG_HOST": "example.com",
+    "UBUNTU_INSIGHTS_INGEST_SERVICE_DBCONFIG_PORT": "5432",
+    "UBUNTU_INSIGHTS_INGEST_SERVICE_DBCONFIG_USER": "foo",
+    "UBUNTU_INSIGHTS_INGEST_SERVICE_DBCONFIG_PASSWORD": "bar",
+    "UBUNTU_INSIGHTS_INGEST_SERVICE_DBCONFIG_DBNAME": "insights",
+}
 
-    execute_migrations.assert_called_once()
+WEB_COMMAND = (
+    f"/bin/ubuntu-insights-web-service "
+    f"{WEB_ALLOWLIST_PATH} "
+    f"--listen-port={WEB_PORT} "
+    f"--reports-dir={REPORTS_CACHE_MOUNT_LOCATION} "
+    f"--metrics-port={WEB_PROMETHEUS_PORT} "
+    "--json-logs "
+    "-v"
+)
+INGEST_COMMAND = (
+    f"/bin/ubuntu-insights-ingest-service "
+    f"{INGEST_ALLOWLIST_PATH} "
+    f"--reports-dir={REPORTS_CACHE_MOUNT_LOCATION} "
+    f"--metrics-port={INGEST_PROMETHEUS_PORT} "
+    "--json-logs "
+    "-v"
+)
 
 
-def test_pebble_layer():
-    ctx = testing.Context(UbuntuInsightsCharm)
-    container = testing.Container(name=CONTAINER_NAME, can_connect=True)
-    state_in = testing.State(
-        containers={container},
-        leader=True,
+def test_ready_state_converges_workload(ctx, ready_state):
+    state_in = dataclasses.replace(
+        ready_state,
+        config={
+            "web-apps": "linux",
+            "ingest-apps": "linux",
+            "web-legacy": False,
+            "ingest-legacy": False,
+        },
     )
-    with patch.object(UbuntuInsightsCharm, "_execute_migrations") as execute_migrations:
-        state_out = ctx.run(ctx.on.pebble_ready(container), state_in)
-        execute_migrations.assert_called_once()
 
+    state_out = ctx.run(ctx.on.config_changed(), state_in)
+
+    container = state_out.get_container(CONTAINER_NAME)
     expected_plan = {
         "services": {
             ServiceType.WEB.value: {
                 "override": "replace",
                 "summary": "web service",
-                "command": (
-                    f"/bin/ubuntu-insights-web-service "
-                    f"{WEB_ALLOWLIST_PATH} "
-                    f"--listen-port=8080 "
-                    f"--reports-dir={REPORTS_CACHE_MOUNT_LOCATION} "
-                    f"--metrics-port={WEB_PROMETHEUS_PORT} "
-                    "--json-logs "
-                    "-v"
-                ),
+                "command": WEB_COMMAND,
                 "startup": "enabled",
             },
             ServiceType.INGEST.value: {
                 "override": "replace",
                 "summary": "ingest service",
-                "command": (
-                    f"/bin/ubuntu-insights-ingest-service "
-                    f"{INGEST_ALLOWLIST_PATH} "
-                    f"--reports-dir={REPORTS_CACHE_MOUNT_LOCATION} "
-                    f"--metrics-port={INGEST_PROMETHEUS_PORT} "
-                    f"--json-logs "
-                    "-v"
-                ),
-                "startup": "disabled",
+                "command": INGEST_COMMAND,
+                "startup": "enabled",
+                "environment": DB_ENVIRONMENT,
             },
         },
         "checks": {
@@ -114,16 +120,23 @@ def test_pebble_layer():
             },
         },
     }
+    assert container.plan == expected_plan
+    assert container.service_statuses[ServiceType.WEB.value] == ops.pebble.ServiceStatus.ACTIVE
+    assert container.service_statuses[ServiceType.INGEST.value] == ops.pebble.ServiceStatus.ACTIVE
 
-    assert state_out.get_container(container.name).plan == expected_plan
+    assert state_out.opened_ports == {testing.TCPPort(WEB_PORT)}
+    assert _allowlist(ctx, state_out, WEB_ALLOWLIST_PATH) == ["linux"]
+    assert _allowlist(ctx, state_out, INGEST_ALLOWLIST_PATH) == ["linux"]
 
-    assert (
-        state_out.get_container(container.name).service_statuses[ServiceType.WEB.value]
-        == ops.pebble.ServiceStatus.ACTIVE
-    )
+    migrate_calls = [
+        args for args in ctx.exec_history[CONTAINER_NAME] if args.command == MIGRATE_COMMAND
+    ]
+    assert len(migrate_calls) == 1
+    assert migrate_calls[0].environment == DB_ENVIRONMENT
+    assert migrate_calls[0].timeout == 120
 
-    # Ingest should be disabled as there isn't a database relation yet
-    assert ServiceType.INGEST.value not in state_out.get_container(container.name).service_statuses
+    assert state_out.workload_version == "1.0.0"
+    assert state_out.unit_status == testing.ActiveStatus()
 
 
 LEGACY_ALLOWLIST_ENTRIES = (
@@ -252,69 +265,171 @@ def test_allowlist_json_is_indented(ctx, ready_state):
     )
 
 
-def test_relation_data():
-    ctx = testing.Context(UbuntuInsightsCharm)
-    relation = testing.Relation(
-        endpoint="database",
-        interface="postgresql_client",
-        remote_app_name="postgresql-k8s",
-        remote_app_data={
-            "endpoints": "example.com:5432",
-            "username": "foo",
-            "password": "bar",
-            "database": "insights",
+DATABASE_RELATION_NO_DATA = testing.Relation(
+    endpoint="database",
+    interface="postgresql_client",
+    remote_app_name="postgresql-k8s",
+)
+
+VERSION_COMMAND = ["/bin/ubuntu-insights-web-service", "version"]
+
+
+def test_database_environment_is_passed_to_ingest(ctx, ready_state):
+    state_out = ctx.run(ctx.on.config_changed(), ready_state)
+
+    ingest = state_out.get_container(CONTAINER_NAME).plan.services[ServiceType.INGEST.value]
+    assert ingest.environment == DB_ENVIRONMENT
+
+
+def test_no_database_relation_blocks(ctx, ready_state):
+    state_in = dataclasses.replace(ready_state, relations=set())
+
+    state_out = ctx.run(ctx.on.config_changed(), state_in)
+
+    assert state_out.unit_status == testing.BlockedStatus("Missing database relation")
+
+
+def test_database_without_data_waits(ctx, ready_state):
+    state_in = dataclasses.replace(ready_state, relations={DATABASE_RELATION_NO_DATA})
+
+    state_out = ctx.run(ctx.on.config_changed(), state_in)
+
+    assert state_out.unit_status == testing.WaitingStatus("Waiting for database")
+
+
+def test_ingest_is_stopped_without_database_relation(ctx, running_ingest_state):
+    state_in = dataclasses.replace(running_ingest_state, relations=set())
+
+    state_out = ctx.run(ctx.on.config_changed(), state_in)
+
+    container = state_out.get_container(CONTAINER_NAME)
+    assert state_out.unit_status == testing.BlockedStatus("Missing database relation")
+    assert container.plan.services[ServiceType.INGEST.value].startup == "disabled"
+    assert container.plan.services[ServiceType.WEB.value].startup == "enabled"
+    assert (
+        container.service_statuses[ServiceType.INGEST.value] == ops.pebble.ServiceStatus.INACTIVE
+    )
+    assert container.service_statuses[ServiceType.WEB.value] == ops.pebble.ServiceStatus.ACTIVE
+
+
+def test_ingest_is_stopped_when_database_is_not_ready(ctx, running_ingest_state):
+    state_in = dataclasses.replace(running_ingest_state, relations={DATABASE_RELATION_NO_DATA})
+
+    state_out = ctx.run(ctx.on.config_changed(), state_in)
+
+    container = state_out.get_container(CONTAINER_NAME)
+    assert state_out.unit_status == testing.WaitingStatus("Waiting for database")
+    assert container.plan.services[ServiceType.INGEST.value].startup == "disabled"
+    assert container.plan.services[ServiceType.WEB.value].startup == "enabled"
+    assert (
+        container.service_statuses[ServiceType.INGEST.value] == ops.pebble.ServiceStatus.INACTIVE
+    )
+    assert container.service_statuses[ServiceType.WEB.value] == ops.pebble.ServiceStatus.ACTIVE
+
+
+def test_debug_uses_double_verbose(ctx, ready_state):
+    state_in = dataclasses.replace(ready_state, config={"debug": True})
+
+    state_out = ctx.run(ctx.on.config_changed(), state_in)
+
+    services = state_out.get_container(CONTAINER_NAME).plan.services
+    assert services[ServiceType.WEB.value].command == WEB_COMMAND.rsplit(" ", 1)[0] + " -vv"
+    assert services[ServiceType.INGEST.value].command == INGEST_COMMAND.rsplit(" ", 1)[0] + " -vv"
+
+
+def test_failed_migration_blocks_and_leaves_ingest_enabled(ctx, ready_state):
+    container = dataclasses.replace(
+        ready_state.get_container(CONTAINER_NAME),
+        execs={
+            testing.Exec(
+                command_prefix=MIGRATE_COMMAND,
+                return_code=1,
+                stderr="migration failed\n",
+            ),
+            testing.Exec(
+                command_prefix=VERSION_COMMAND,
+                return_code=0,
+                stdout="ubuntu-insights-web-service\t1.0.0\n",
+            ),
         },
     )
-    container = testing.Container(name=CONTAINER_NAME, can_connect=True)
-    state_in = testing.State(
-        containers={container},
-        relations={relation},
-        leader=True,
+    state_in = dataclasses.replace(ready_state, containers={container})
+
+    state_out = ctx.run(ctx.on.config_changed(), state_in)
+
+    container_out = state_out.get_container(CONTAINER_NAME)
+    assert state_out.unit_status == testing.BlockedStatus(
+        "Database migration failed, see debug-log"
+    )
+    assert container_out.plan.services[ServiceType.INGEST.value].startup == "enabled"
+    assert (
+        container_out.service_statuses[ServiceType.INGEST.value] == ops.pebble.ServiceStatus.ACTIVE
     )
 
-    state_out = ctx.run(ctx.on.relation_changed(relation), state_in)
 
-    assert state_out.get_container(container.name).layers[container.name].services[
-        ServiceType.INGEST.value
-    ].environment == {
-        "UBUNTU_INSIGHTS_INGEST_SERVICE_DBCONFIG_HOST": "example.com",
-        "UBUNTU_INSIGHTS_INGEST_SERVICE_DBCONFIG_PORT": "5432",
-        "UBUNTU_INSIGHTS_INGEST_SERVICE_DBCONFIG_USER": "foo",
-        "UBUNTU_INSIGHTS_INGEST_SERVICE_DBCONFIG_PASSWORD": "bar",
-        "UBUNTU_INSIGHTS_INGEST_SERVICE_DBCONFIG_DBNAME": "insights",
-    }
+def test_timed_out_migration_blocks(ctx, ready_state):
+    real_exec = ops.Container.exec
 
+    def fake_exec(container, *args, **kwargs):
+        if args and args[0] == MIGRATE_COMMAND:
+            raise ops.pebble.TimeoutError("timed out")
+        return real_exec(container, *args, **kwargs)
 
-def test_database_relation_broken():
-    ctx = testing.Context(UbuntuInsightsCharm)
-    relation = testing.Relation(
-        endpoint="database",
-        interface="postgresql_client",
-        remote_app_name="postgresql-k8s",
-    )
-    container = testing.Container(name=CONTAINER_NAME, can_connect=True)
-    state_in = testing.State(
-        containers={container},
-        relations={relation},
-        leader=True,
+    with patch.object(ops.Container, "exec", fake_exec):
+        state_out = ctx.run(ctx.on.config_changed(), ready_state)
+
+    assert state_out.unit_status == testing.BlockedStatus(
+        "Database migration failed, see debug-log"
     )
 
-    state_out = ctx.run(ctx.on.relation_broken(relation), state_in)
 
-    assert state_out.unit_status == testing.BlockedStatus("Waiting for database relation")
+def test_non_leader_never_runs_migrations(ctx, ready_state):
+    state_in = dataclasses.replace(ready_state, leader=False)
+
+    state_out = ctx.run(ctx.on.config_changed(), state_in)
+
+    assert state_out.unit_status == testing.ActiveStatus()
+    assert not any(args.command == MIGRATE_COMMAND for args in ctx.exec_history[CONTAINER_NAME])
 
 
-def test_no_database_blocked():
-    ctx = testing.Context(UbuntuInsightsCharm)
-    container = testing.Container(name=CONTAINER_NAME, can_connect=True)
-    state_in = testing.State(
-        containers={container},
-        leader=True,
+def test_workload_version_is_set_while_ingest_is_disabled(ctx, ready_state):
+    state_in = dataclasses.replace(ready_state, relations=set())
+
+    state_out = ctx.run(ctx.on.config_changed(), state_in)
+
+    assert state_out.workload_version == "1.0.0"
+    assert state_out.unit_status == testing.BlockedStatus("Missing database relation")
+
+
+def test_workload_version_failure_keeps_previous_version(ctx, ready_state, caplog):
+    container = dataclasses.replace(
+        ready_state.get_container(CONTAINER_NAME),
+        execs={
+            testing.Exec(command_prefix=MIGRATE_COMMAND, return_code=0),
+            testing.Exec(command_prefix=VERSION_COMMAND, return_code=1, stderr="no version\n"),
+        },
     )
+    state_in = dataclasses.replace(ready_state, containers={container}, workload_version="0.9.0")
 
-    state_out = ctx.run(ctx.on.collect_unit_status(), state_in)
+    with caplog.at_level(logging.WARNING):
+        state_out = ctx.run(ctx.on.config_changed(), state_in)
 
-    assert state_out.unit_status == testing.BlockedStatus("Waiting for database relation")
+    assert state_out.workload_version == "0.9.0"
+    assert state_out.unit_status == testing.ActiveStatus()
+    assert any("Unable to read the workload version" in r.message for r in caplog.records)
+
+
+def test_relation_broken_stops_ingest_and_blocks(ctx, running_ingest_state):
+    relation = next(iter(running_ingest_state.relations))
+
+    state_out = ctx.run(ctx.on.relation_broken(relation), running_ingest_state)
+
+    container = state_out.get_container(CONTAINER_NAME)
+    assert state_out.unit_status == testing.BlockedStatus("Missing database relation")
+    assert (
+        container.service_statuses[ServiceType.INGEST.value] == ops.pebble.ServiceStatus.INACTIVE
+    )
+    assert container.plan.services[ServiceType.WEB.value].startup == "enabled"
 
 
 def test_storage_attached():
