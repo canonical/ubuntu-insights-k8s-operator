@@ -25,6 +25,18 @@ wheels = [
 ]
 
 [[package]]
+name = "charmlibs-pathops"
+version = "1.4.1"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "ops" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/22/2a/93d0c5dc9a4055ba74233e4574e9b27fa609b07f5926579b4f9c8bc1d642/charmlibs_pathops-1.4.1.tar.gz", hash = "sha256:443fa7f6a9b818c0030a674e7fe8622ea2a4d253c3820b4e414bfa84dd221f12", size = 23018, upload-time = "2026-11-10T07:15:42.309Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/b1/6c/91f89642f07d6865651ec8528206a86d0b105b2bb3fca61d83b752231f3a/charmlibs_pathops-1.4.1-py3-none-any.whl", hash = "sha256:ceb960fbc1ac58b337cb7fcb561d6a56a1952d4f6c7a009cc6f754aaaa6964d5", size = 28072, upload-time = "2026-11-10T07:15:41.164Z" },
+]
+
+[[package]]
 name = "charset-normalizer"
 version = "3.5.3"
 source = { registry = "https://pypi.org/simple" }
@@ -987,8 +999,10 @@ wheels = [
 name = "ubuntu-insights-k8s-operator"
 source = { virtual = "." }
 dependencies = [
+    { name = "charmlibs-pathops" },
     { name = "cosl" },
     { name = "ops" },
+    { name = "pydantic" },
     { name = "requests" },
 ]
 
@@ -1003,8 +1017,10 @@ test = [
 
 [package.metadata]
 requires-dist = [
+    { name = "charmlibs-pathops", specifier = "==1.4.1" },
     { name = "cosl", specifier = "==1.12.1" },
     { name = "ops", specifier = "==3.10.0" },
+    { name = "pydantic", specifier = "==2.14.4" },
     { name = "requests", specifier = "==2.34.2" },
 ]
 
