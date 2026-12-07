@@ -135,6 +135,8 @@ There are some pre-configured environments that can be used for linting and form
 
 Integration tests are driven by [charm-ci](https://github.com/canonical/charm-ci) (`opcli`), using the same flow locally and in CI. The build plan is in `artifacts.yaml`, the test environment in `concierge.yaml`, and the test orchestration in `spread.yaml`.
 
+`uv sync --group integration` installs what the integration tests need, on top of the `test` group.
+
 Install `opcli` and its tooling:
 
 ```bash

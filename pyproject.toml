@@ -13,7 +13,9 @@ dependencies = [
 
 # Required group: these are all dependencies required to run all the charm's tests.
 [dependency-groups]
-test = ["ops[testing]", "jubilant==1.15.0", "pytest", "coverage[toml]", "requests==2.34.2"]
+test = ["ops[testing]", "jubilant==1.15.0", "pytest", "coverage[toml]"]
+# Required group: everything the integration tests need, on top of the test group.
+integration = [{ include-group = "test" }, "requests==2.34.2"]
 
 [[tool.uv.index]]
 name = "pypi"

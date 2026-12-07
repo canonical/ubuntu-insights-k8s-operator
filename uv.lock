@@ -1006,13 +1006,20 @@ dependencies = [
 ]
 
 [package.dev-dependencies]
-test = [
+integration = [
     { name = "coverage", version = "7.16.2", source = { registry = "https://pypi.org/simple" }, extra = ["toml"], marker = "python_full_version < '3.11'" },
     { name = "coverage", version = "7.17.4", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.11'" },
     { name = "jubilant" },
     { name = "ops", extra = ["testing"] },
     { name = "pytest" },
     { name = "requests" },
+]
+test = [
+    { name = "coverage", version = "7.16.2", source = { registry = "https://pypi.org/simple" }, extra = ["toml"], marker = "python_full_version < '3.11'" },
+    { name = "coverage", version = "7.17.4", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.11'" },
+    { name = "jubilant" },
+    { name = "ops", extra = ["testing"] },
+    { name = "pytest" },
 ]
 
 [package.metadata]
@@ -1024,12 +1031,18 @@ requires-dist = [
 ]
 
 [package.metadata.requires-dev]
-test = [
+integration = [
     { name = "coverage", extras = ["toml"] },
     { name = "jubilant", specifier = "==1.15.0" },
     { name = "ops", extras = ["testing"] },
     { name = "pytest" },
     { name = "requests", specifier = "==2.34.2" },
+]
+test = [
+    { name = "coverage", extras = ["toml"] },
+    { name = "jubilant", specifier = "==1.15.0" },
+    { name = "ops", extras = ["testing"] },
+    { name = "pytest" },
 ]
 
 [[package]]
