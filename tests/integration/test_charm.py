@@ -266,6 +266,7 @@ def test_migrated_version_in_a_recreated_database(
     secondary = "postgresql-k8s-secondary"
 
     # A short update-status interval gives the idle check a real interval to cover.
+    original_interval = juju.model_config().get("update-status-hook-interval", "5m")
     juju.model_config({"update-status-hook-interval": "10s"})
     try:
         juju.deploy(
@@ -321,4 +322,4 @@ def test_migrated_version_in_a_recreated_database(
         juju.wait(lambda status: jubilant.all_agents_idle(status, app), successes=3)
         assert _leader_migration_count(juju) == migrations
     finally:
-        juju.model_config({"update-status-hook-interval": "5m"})
+        juju.model_config({"update-status-hook-interval": str(original_interval)})
