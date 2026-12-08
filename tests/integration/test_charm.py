@@ -256,12 +256,12 @@ def test_migrated_version_in_a_recreated_database(
     app: str,
     juju: jubilant.Juju,
 ):
-    """Re-relate to a fresh database and check the follower gates ingest on its marker.
+    """Re-relate to a fresh database and check the follower gates ingest on the Migrated version.
 
-    Appended after `test_add_unit`, so the application has two units. The leader and
-    follower hooks race, so the follower may already be active before the first status
-    poll observes it waiting. The gate check therefore asserts the waiting messages
-    whenever a wait is observed, but does not require observing one.
+    Appended after `test_add_unit`, so the application has two units. "The follower stays
+    Waiting until the leader has migrated" is asserted only when a wait is observed: both
+    units receive the new credentials at the same instant and the leader may migrate before
+    the first status poll, and Juju 3.6 has no unit suspension to hold it back.
     """
     secondary = "postgresql-k8s-secondary"
 
@@ -296,6 +296,17 @@ def test_migrated_version_in_a_recreated_database(
 
         units = status.get_units(app)
         assert all(unit.is_active for unit in units.values())
+
+        debug_log = juju.debug_log(limit=0)
+        follower_wait = any(
+            "Waiting for leader to run migrations" in line and f"{app}/1" in line
+            for line in debug_log.splitlines()
+        )
+        logger.info(
+            "Follower %s/1 %s a 'Waiting for leader to run migrations' record in debug-log",
+            app,
+            "shows" if follower_wait else "does not show",
+        )
 
         # The fresh database carries its own Migrated version.
         task = juju.run(f"{secondary}/0", "get-password", {"username": "operator"})

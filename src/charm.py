@@ -285,7 +285,7 @@ class UbuntuInsightsCharm(ops.CharmBase):
         """Read the Migrated version, treating a missing schema or table as unset.
 
         Returns:
-            The recorded Migrated version, or None if the marker is not there yet.
+            The recorded Migrated version, or None if it is not recorded yet.
         """
         with self._database.connect() as connection:
             try:

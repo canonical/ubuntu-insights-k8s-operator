@@ -460,7 +460,9 @@ def _without_replica_relation(state):
     )
 
 
-def test_migrated_version_sql_is_schema_qualified(ctx, ready_state, mock_database):
+def test_leader_writes_the_migrated_version_with_schema_qualified_sql(
+    ctx, ready_state, mock_database
+):
     ctx.run(ctx.on.config_changed(), ready_state)
 
     statements = [call.args[0] for call in mock_database.cursor.execute.call_args_list]
@@ -487,7 +489,7 @@ def test_migrated_version_write_rolls_back_on_error(ctx, ready_state, mock_datab
     mock_database.connection.commit.assert_not_called()
 
 
-def test_marker_write_connection_failure_waits_for_database_connection(
+def test_migrated_version_write_connection_failure_waits_for_database_connection(
     ctx, ready_state, mock_database
 ):
     mock_database.connect.side_effect = psycopg.OperationalError("unreachable")
@@ -503,16 +505,46 @@ def test_marker_write_connection_failure_waits_for_database_connection(
     assert "migrations-notice" not in replica.local_unit_data
 
 
+def test_migrated_version_write_connection_failure_leaves_a_running_ingest_service_alone(
+    ctx, running_ingest_state, mock_database
+):
+    real_stop = ops.Container.stop
+    stopped = []
+
+    def recording_stop(container, *service_names, **kwargs):
+        stopped.extend(service_names)
+        return real_stop(container, *service_names, **kwargs)
+
+    mock_database.connect.side_effect = psycopg.OperationalError("unreachable")
+
+    with patch.object(ops.Container, "stop", recording_stop):
+        state_out = ctx.run(ctx.on.config_changed(), running_ingest_state)
+
+    container = state_out.get_container(CONTAINER_NAME)
+    assert state_out.unit_status == testing.WaitingStatus("Waiting for database connection")
+    assert container.service_statuses[ServiceType.INGEST.value] == ops.pebble.ServiceStatus.ACTIVE
+    assert stopped == []
+
+
 def test_leader_writes_a_fresh_migrations_notice_on_every_reconcile(ctx, ready_state):
-    first = ctx.run(ctx.on.config_changed(), ready_state)
-    first_notice = first.get_relations(REPLICA_ENDPOINT)[0].local_unit_data["migrations-notice"]
+    existing_notice = str(uuid.uuid4())
+    replica = dataclasses.replace(
+        ready_state.get_relations(REPLICA_ENDPOINT)[0],
+        local_unit_data={"migrations-notice": existing_notice},
+    )
+    state_in = dataclasses.replace(
+        ready_state,
+        relations={
+            replica if relation.id == replica.id else relation
+            for relation in ready_state.relations
+        },
+    )
 
-    second = ctx.run(ctx.on.config_changed(), first)
-    second_notice = second.get_relations(REPLICA_ENDPOINT)[0].local_unit_data["migrations-notice"]
+    state_out = ctx.run(ctx.on.config_changed(), state_in)
 
-    assert uuid.UUID(first_notice)
-    assert uuid.UUID(second_notice)
-    assert first_notice != second_notice
+    notice = state_out.get_relations(REPLICA_ENDPOINT)[0].local_unit_data["migrations-notice"]
+    assert uuid.UUID(notice)
+    assert notice != existing_notice
 
 
 def test_leader_without_replica_relation_waits(ctx, ready_state, mock_database):
