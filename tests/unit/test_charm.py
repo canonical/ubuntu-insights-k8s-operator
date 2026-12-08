@@ -585,6 +585,21 @@ def test_follower_without_a_current_migrated_version_waits(
     assert not _migrate_calls(ctx)
 
 
+def test_follower_without_a_current_migrated_version_leaves_running_ingest_alone(
+    ctx, running_ingest_state, mock_database
+):
+    mock_database.cursor.fetchone.return_value = ("0.9.0",)
+
+    state_out = ctx.run(
+        ctx.on.config_changed(), dataclasses.replace(running_ingest_state, leader=False)
+    )
+
+    container = state_out.get_container(CONTAINER_NAME)
+    assert state_out.unit_status == testing.WaitingStatus("Waiting for leader to run migrations")
+    assert container.service_statuses[ServiceType.INGEST.value] == ops.pebble.ServiceStatus.ACTIVE
+    assert not _migrate_calls(ctx)
+
+
 def test_follower_database_connection_failure_waits_for_database_connection(
     ctx, ready_state, mock_database
 ):
