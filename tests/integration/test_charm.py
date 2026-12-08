@@ -299,7 +299,7 @@ def test_migrated_version_in_a_recreated_database(
 
         debug_log = juju.debug_log(limit=0)
         follower_wait = any(
-            "Waiting for leader to run migrations" in line and f"{app}/1" in line
+            "Waiting for leader to run migrations" in line and f"unit-{app}-1:" in line
             for line in debug_log.splitlines()
         )
         logger.info(
