@@ -9,6 +9,8 @@ dependencies = [
     "cosl==1.12.1",
     "pydantic==2.14.4",
     "charmlibs-pathops==1.4.1",
+    "psycopg[binary]==3.3.9",
+    "tenacity==9.2.1",
 ]
 
 # Required group: the tools each tox environment installs, and the test umbrella group.
