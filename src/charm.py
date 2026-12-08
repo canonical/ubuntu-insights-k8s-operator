@@ -162,14 +162,17 @@ class UbuntuInsightsCharm(ops.CharmBase):
                 self._apply_layer(config, ingest_service=INGEST_PLACEHOLDER_SERVICE)
                 self._stop_ingest()
                 raise
-            # A replan starts the ingest service, so the ingest service is left out of the layer
-            # until the migrations have run.
+            # The ingest service is left out of the layer until the migrations have run, and
+            # started explicitly afterwards: its startup is disabled, so that neither a replan
+            # nor Pebble itself starts it before the charm has checked the migrations. A running
+            # ingest service is left alone: the migrations ran at some point.
             try:
                 self._reconcile_migrations(db_environment, workload_version)
             except UbuntuInsightsStatusException:
-                self._apply_layer_without_starting_ingest(config)
+                self._apply_layer(config, ingest_service=None)
                 raise
             self._apply_layer(config, ingest_service=self._ingest_service(config, db_environment))
+            self.container.start(ServiceType.INGEST.value)
         except UbuntuInsightsStatusException as e:
             logger.info("Reconciliation process terminated early, status exception raised: %s", e)
             self.unit.status = e.status
@@ -407,25 +410,13 @@ class UbuntuInsightsCharm(ops.CharmBase):
         self.container.add_layer(self.container.name, layer, combine=True)
         self.container.replan()
 
-    def _apply_layer_without_starting_ingest(self, config: CharmConfig) -> None:
-        """Replan the web service while the ingest service waits for the migrations.
-
-        A replan starts every service with startup enabled, so an ingest service that was
-        stopped is stopped again. One that was running is left alone: the migrations ran at
-        some point.
-
-        Args:
-            config: The validated charm configuration.
-        """
-        ingest_was_running = self._ingest_is_running()
-        self._apply_layer(config, ingest_service=None)
-        if not ingest_was_running:
-            self._stop_ingest()
-
     def _ingest_service(
         self, config: CharmConfig, environment: dict[str, str]
     ) -> ops.pebble.ServiceDict:
         """Return the ingest service definition for the given database environment.
+
+        The service is not started automatically. Reconcile starts it itself once the
+        migrations have run.
 
         Args:
             config: The validated charm configuration.
@@ -445,19 +436,17 @@ class UbuntuInsightsCharm(ops.CharmBase):
                     debug,
                 ]
             ).strip(),
-            "startup": "enabled",
+            "startup": "disabled",
             "environment": environment,
         }
 
-    def _ingest_is_running(self) -> bool:
-        """Return whether the plan defines an ingest service that is running."""
-        if ServiceType.INGEST.value not in self.container.get_plan().services:
-            return False
-        return self.container.get_service(ServiceType.INGEST.value).is_running()
-
     def _stop_ingest(self) -> None:
-        """Stop the ingest service if it is running."""
-        if self._ingest_is_running():
+        """Stop the ingest service, which the stand-in definition may have restarted."""
+        plan = self.container.get_plan().services
+        if (
+            ServiceType.INGEST.value in plan
+            and self.container.get_service(ServiceType.INGEST.value).is_running()
+        ):
             self.container.stop(ServiceType.INGEST.value)
 
     @property

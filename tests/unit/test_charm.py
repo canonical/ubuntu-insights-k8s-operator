@@ -138,7 +138,7 @@ def test_ready_state_converges_workload(ctx, ready_state, mock_database):
                 "override": "replace",
                 "summary": "ingest service",
                 "command": INGEST_COMMAND,
-                "startup": "enabled",
+                "startup": "disabled",
                 "environment": DB_ENVIRONMENT,
             },
         },
@@ -690,54 +690,27 @@ def test_database_connection_recovery_is_retried_on_the_next_hook(ctx, ready_sta
     assert not _migrate_calls(ctx)
 
 
-@pytest.mark.parametrize(
-    "ingest_status", [ops.pebble.ServiceStatus.INACTIVE, ops.pebble.ServiceStatus.ACTIVE]
-)
-def test_ingest_keeps_its_state_while_migrations_are_gated(
-    ctx, ready_state, mock_database, ingest_status
-):
-    """A replan starts every service with startup enabled, so a stopped ingest is stopped again.
+def test_stopped_ingest_stays_stopped_while_migrations_are_gated(ctx, ready_state, mock_database):
+    """The replan that keeps the web service converged must not start a stopped ingest service.
 
-    One that was running is left alone: the migrations ran at some point.
+    The first reconciliation writes the plan, as on a unit that has run the ingest service.
     """
-    real_stop = ops.Container.stop
-    stopped = []
-
-    def recording_stop(container, *service_names, **kwargs):
-        stopped.extend(service_names)
-        return real_stop(container, *service_names, **kwargs)
-
-    ingest_layer = ops.pebble.Layer(
-        {
-            "summary": "ubuntu-insights layer",
-            "services": {
-                ServiceType.INGEST.value: {
-                    "override": "replace",
-                    "summary": "ingest service",
-                    "command": INGEST_COMMAND,
-                    "startup": "enabled",
-                },
-            },
-        }
-    )
+    state_out = ctx.run(ctx.on.config_changed(), ready_state)
     container = dataclasses.replace(
-        ready_state.get_container(CONTAINER_NAME),
-        layers={"ubuntu-insights-server": ingest_layer},
-        service_statuses={ServiceType.INGEST.value: ingest_status},
+        state_out.get_container(CONTAINER_NAME),
+        service_statuses={ServiceType.INGEST.value: ops.pebble.ServiceStatus.INACTIVE},
     )
     mock_database.cursor.fetchone.return_value = ("0.9.0",)
-    state_in = dataclasses.replace(ready_state, containers={container}, leader=False)
+    state_in = dataclasses.replace(state_out, containers={container}, leader=False)
 
-    with patch.object(ops.Container, "stop", recording_stop):
-        state_out = ctx.run(ctx.on.config_changed(), state_in)
+    state_out = ctx.run(ctx.on.config_changed(), state_in)
 
     container = state_out.get_container(CONTAINER_NAME)
     assert state_out.unit_status == testing.WaitingStatus("Waiting for leader to run migrations")
-    assert container.service_statuses[ServiceType.INGEST.value] == ingest_status
-    assert container.plan.services[ServiceType.INGEST.value].startup == "enabled"
+    assert (
+        container.service_statuses[ServiceType.INGEST.value] == ops.pebble.ServiceStatus.INACTIVE
+    )
     assert container.service_statuses[ServiceType.WEB.value] == ops.pebble.ServiceStatus.ACTIVE
-    expected_stops = [] if ingest_status == ops.pebble.ServiceStatus.ACTIVE else ["ingest-service"]
-    assert stopped == expected_stops
 
 
 def test_failed_migration_leaves_a_running_ingest_service_alone(ctx, running_ingest_state):
