@@ -10,6 +10,7 @@ import pytest
 from ops import testing
 
 from charm import CONTAINER_NAME, MIGRATIONS_PATH, UbuntuInsightsCharm
+from relations.ubuntu_insights_replica import UbuntuInsightsReplica
 
 DATABASE_RELATION = testing.Relation(
     endpoint="database",
@@ -21,6 +22,10 @@ DATABASE_RELATION = testing.Relation(
         "password": "bar",
         "database": "insights",
     },
+)
+
+REPLICA_RELATION = testing.PeerRelation(
+    endpoint=UbuntuInsightsReplica.RELATION_NAME, interface="ubuntu-insights-replica"
 )
 
 MIGRATE_COMMAND = ["/bin/ubuntu-insights-ingest-service", "migrate", MIGRATIONS_PATH]
@@ -71,7 +76,7 @@ def ready_state(base_state):
     return dataclasses.replace(
         base_state,
         containers={container},
-        relations={DATABASE_RELATION},
+        relations={DATABASE_RELATION, REPLICA_RELATION},
         leader=True,
     )
 

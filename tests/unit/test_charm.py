@@ -28,8 +28,11 @@ from charm import (
     ServiceType,
     UbuntuInsightsCharm,
 )
+from relations.ubuntu_insights_replica import UbuntuInsightsReplica
 from tests.unit.conftest import MIGRATE_COMMAND, version_exec
 
+REPLICA_ENDPOINT = UbuntuInsightsReplica.RELATION_NAME
+MIGRATED_VERSION_KEY = UbuntuInsightsReplica.MIGRATED_VERSION_KEY
 REPORTS_CACHE_MOUNT_LOCATION = "/var/lib/ubuntu-insights/"
 APP_NAME = "ubuntu-insights-server-k8s"
 NGINX_ROUTE_RELATION = testing.Relation(endpoint="nginx-route", interface="nginx-route")
@@ -59,8 +62,9 @@ def test_reconcile_is_bound_to_exactly_the_routed_events(ctx, ready_state):
         ("secret_changed", ops.SecretChangedEvent),
         ("database_created", DatabaseCreatedEvent),
         ("endpoints_changed", DatabaseEndpointsChangedEvent),
+        ("ubuntu_insights_replica_relation_changed", ops.RelationChangedEvent),
     }
-    assert len(observed) == 11
+    assert len(observed) == 12
 
 
 def test_invalid_config_blocks_and_does_not_publish_route(ctx, ready_state):
@@ -158,8 +162,32 @@ def test_ready_state_converges_workload(ctx, ready_state):
     assert migrate_calls[0].environment == DB_ENVIRONMENT
     assert migrate_calls[0].timeout == 120
 
+    assert state_out.get_relations(REPLICA_ENDPOINT)[0].local_app_data == {
+        MIGRATED_VERSION_KEY: "1.0.0"
+    }
     assert state_out.workload_version == "1.0.0"
     assert state_out.unit_status == testing.ActiveStatus()
+
+
+def test_ingest_is_not_replanned_before_the_migrations_ran(ctx, ready_state):
+    """A replan starts the ingest service, so none may happen before the migrations ran."""
+    real_replan = ops.Container.replan
+    migrations_ran_before_each_replan = []
+
+    def recording_replan(container, *args, **kwargs):
+        history = ctx.exec_history[CONTAINER_NAME]
+        migrations_ran_before_each_replan.append(
+            any(args.command == MIGRATE_COMMAND for args in history)
+        )
+        return real_replan(container, *args, **kwargs)
+
+    with patch.object(ops.Container, "replan", recording_replan):
+        state_out = ctx.run(ctx.on.config_changed(), ready_state)
+
+    assert migrations_ran_before_each_replan
+    assert all(migrations_ran_before_each_replan)
+    container = state_out.get_container(CONTAINER_NAME)
+    assert container.service_statuses[ServiceType.INGEST.value] == ops.pebble.ServiceStatus.ACTIVE
 
 
 LEGACY_ALLOWLIST_ENTRIES = (
@@ -382,9 +410,13 @@ def test_debug_uses_double_verbose(ctx, ready_state):
     assert services[ServiceType.INGEST.value].command == INGEST_COMMAND.rsplit(" ", 1)[0] + " -vv"
 
 
-def test_failed_migration_blocks_and_leaves_ingest_enabled(ctx, ready_state):
+FAILED_MIGRATION_STATUS = testing.BlockedStatus("Database migration failed, see debug-log")
+
+
+def _failing_migration_state(state):
+    """Replace the migration of a ready state with one that fails."""
     container = dataclasses.replace(
-        ready_state.get_container(CONTAINER_NAME),
+        state.get_container(CONTAINER_NAME),
         execs={
             testing.Exec(
                 command_prefix=MIGRATE_COMMAND,
@@ -394,18 +426,39 @@ def test_failed_migration_blocks_and_leaves_ingest_enabled(ctx, ready_state):
             version_exec(),
         },
     )
-    state_in = dataclasses.replace(ready_state, containers={container})
+    return dataclasses.replace(state, containers={container})
 
-    state_out = ctx.run(ctx.on.config_changed(), state_in)
 
-    container_out = state_out.get_container(CONTAINER_NAME)
-    assert state_out.unit_status == testing.BlockedStatus(
-        "Database migration failed, see debug-log"
-    )
-    assert container_out.plan.services[ServiceType.INGEST.value].startup == "enabled"
-    assert (
-        container_out.service_statuses[ServiceType.INGEST.value] == ops.pebble.ServiceStatus.ACTIVE
-    )
+def test_failed_migration_blocks_and_does_not_start_ingest(ctx, ready_state):
+    state_out = ctx.run(ctx.on.config_changed(), _failing_migration_state(ready_state))
+
+    container = state_out.get_container(CONTAINER_NAME)
+    assert state_out.unit_status == FAILED_MIGRATION_STATUS
+    # The web service does not need the database, so it is still replanned into service.
+    assert container.plan.services[ServiceType.WEB.value].startup == "enabled"
+    assert container.service_statuses == {ServiceType.WEB.value: ops.pebble.ServiceStatus.ACTIVE}
+    assert ServiceType.INGEST.value not in container.plan.services
+    assert state_out.get_relations(REPLICA_ENDPOINT)[0].local_app_data == {}
+
+
+def test_failed_migration_leaves_a_running_ingest_service_alone(ctx, running_ingest_state):
+    """A running ingest service means the migrations ran at some point, so it is not stopped."""
+    real_stop = ops.Container.stop
+    stopped = []
+
+    def recording_stop(container, *service_names, **kwargs):
+        stopped.extend(service_names)
+        return real_stop(container, *service_names, **kwargs)
+
+    with patch.object(ops.Container, "stop", recording_stop):
+        state_out = ctx.run(
+            ctx.on.config_changed(), _failing_migration_state(running_ingest_state)
+        )
+
+    container = state_out.get_container(CONTAINER_NAME)
+    assert state_out.unit_status == FAILED_MIGRATION_STATUS
+    assert container.service_statuses[ServiceType.INGEST.value] == ops.pebble.ServiceStatus.ACTIVE
+    assert stopped == []
 
 
 def test_timed_out_migration_blocks(ctx, ready_state):
@@ -419,9 +472,9 @@ def test_timed_out_migration_blocks(ctx, ready_state):
     with patch.object(ops.Container, "exec", fake_exec):
         state_out = ctx.run(ctx.on.config_changed(), ready_state)
 
-    assert state_out.unit_status == testing.BlockedStatus(
-        "Database migration failed, see debug-log"
-    )
+    container = state_out.get_container(CONTAINER_NAME)
+    assert state_out.unit_status == FAILED_MIGRATION_STATUS
+    assert container.service_statuses == {ServiceType.WEB.value: ops.pebble.ServiceStatus.ACTIVE}
 
 
 def test_pebble_connection_error_after_the_pebble_check_waits(ctx, ready_state):
@@ -438,15 +491,6 @@ def test_pebble_connection_error_after_the_pebble_check_waits(ctx, ready_state):
     assert state_out.unit_status == testing.WaitingStatus("Waiting for Pebble")
 
 
-def test_non_leader_never_runs_migrations(ctx, ready_state):
-    state_in = dataclasses.replace(ready_state, leader=False)
-
-    state_out = ctx.run(ctx.on.config_changed(), state_in)
-
-    assert state_out.unit_status == testing.ActiveStatus()
-    assert not any(args.command == MIGRATE_COMMAND for args in ctx.exec_history[CONTAINER_NAME])
-
-
 def test_workload_version_is_set_while_ingest_is_disabled(ctx, ready_state):
     state_in = dataclasses.replace(ready_state, relations=set())
 
@@ -456,7 +500,7 @@ def test_workload_version_is_set_while_ingest_is_disabled(ctx, ready_state):
     assert state_out.unit_status == testing.BlockedStatus("Missing database relation")
 
 
-def test_workload_version_failure_keeps_previous_version(ctx, ready_state, caplog):
+def test_workload_version_failure_waits_and_keeps_previous_version(ctx, ready_state, caplog):
     container = dataclasses.replace(
         ready_state.get_container(CONTAINER_NAME),
         execs={
@@ -470,7 +514,8 @@ def test_workload_version_failure_keeps_previous_version(ctx, ready_state, caplo
         state_out = ctx.run(ctx.on.config_changed(), state_in)
 
     assert state_out.workload_version == "0.9.0"
-    assert state_out.unit_status == testing.ActiveStatus()
+    assert state_out.unit_status == testing.WaitingStatus("Waiting for workload version")
+    assert not any(args.command == MIGRATE_COMMAND for args in ctx.exec_history[CONTAINER_NAME])
     assert any("Unable to read the workload version" in r.message for r in caplog.records)
 
 

@@ -21,4 +21,7 @@ The workload configuration, files, ports, and relation data the charm should hav
 The single path that observes the current state and moves the unit toward the **Desired state**, regardless of which event fired. The opposite of **Delta handling**.
 _Avoid_: Holistic handler, main hook (holistic names the architecture; reconcile is what its single path does)
 
+**Migrated version**:
+The workload version whose database migrations the leader last ran, kept in the `ubuntu-insights-replica` relation's application data. A unit that does not run the migrations itself starts the ingest service only when the Migrated version is the workload version it runs.
+
 Unit status uses the standard Juju/ops meanings (maintenance, waiting, blocked, active); this charm defines no status vocabulary of its own.

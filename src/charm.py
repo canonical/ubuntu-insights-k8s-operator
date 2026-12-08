@@ -23,6 +23,7 @@ from exceptions import (
     UbuntuInsightsWaitingStatusException,
 )
 from relations.database import DatabaseHandler
+from relations.ubuntu_insights_replica import UbuntuInsightsReplica
 from state import CharmConfig, load_charm_config
 
 logger = logging.getLogger(__name__)
@@ -45,10 +46,16 @@ WEB_ALLOWLIST_PATH = "/etc/ubuntu-insights-service/web-allowlist.json"
 INGEST_ALLOWLIST_PATH = "/etc/ubuntu-insights-service/ingest-allowlist.json"
 
 # Pebble restarts a service whose definition changed, even when the change is there to stop
-# it, and the ingest service exits at once without its database. While ingest should not
-# run, its definition is therefore a stand-in that always starts, and the charm stops the
-# service after replanning.
+# it, and the ingest service exits at once without its database. When the database is gone and
+# the ingest service must not run, its definition is therefore this stand-in, which always
+# starts, and the charm stops the service after replanning.
 INGEST_PLACEHOLDER_COMMAND = "/bin/sleep infinity"
+INGEST_PLACEHOLDER_SERVICE: ops.pebble.ServiceDict = {
+    "override": "replace",
+    "summary": "ingest service",
+    "command": INGEST_PLACEHOLDER_COMMAND,
+    "startup": "disabled",
+}
 
 WEB_PROMETHEUS_PORT = 2112
 INGEST_PROMETHEUS_PORT = 2113
@@ -90,6 +97,7 @@ class UbuntuInsightsCharm(ops.CharmBase):
 
         self.container = self.unit.get_container(CONTAINER_NAME)
         self._database = DatabaseHandler(self, DATABASE_RELATION_NAME)
+        self._replica = UbuntuInsightsReplica(self)
 
         self._logging = LogForwarder(self, relation_name="logging")
         self._metrics_endpoint = MetricsEndpointProvider(
@@ -120,6 +128,7 @@ class UbuntuInsightsCharm(ops.CharmBase):
             self.on[DATABASE_RELATION_NAME].relation_changed,
             self.on[DATABASE_RELATION_NAME].relation_broken,
             self.on[NGINX_ROUTE_RELATION_NAME].relation_changed,
+            self.on[UbuntuInsightsReplica.RELATION_NAME].relation_changed,
             self.on.secret_changed,
             self._database.database.on.database_created,
             self._database.database.on.endpoints_changed,
@@ -141,16 +150,25 @@ class UbuntuInsightsCharm(ops.CharmBase):
             self._require_nginx_route(config)
             self._check_storage()
             self._check_pebble()
-            self._set_workload_version()
+            workload_version = self._workload_version()
+            self.unit.set_workload_version(workload_version)
             self._write_allowlists(config)
             try:
                 db_environment = self._check_database()
             except UbuntuInsightsStatusException:
-                self._apply_layer(config, ingest_environment=None)
+                self._apply_layer(config, ingest_service=INGEST_PLACEHOLDER_SERVICE)
+                self._stop_ingest()
                 raise
-            self._apply_layer(config, ingest_environment=db_environment)
-            if self.unit.is_leader():
-                self._run_migrations(db_environment)
+            # A replan starts the ingest service, so nothing is replanned until the migrations
+            # have run. A running ingest service is left alone: the migrations ran at some point.
+            try:
+                self._replica.reconcile_migrations(
+                    workload_version, lambda: self._run_migrations(db_environment)
+                )
+            except UbuntuInsightsStatusException:
+                self._apply_layer(config, ingest_service=None)
+                raise
+            self._apply_layer(config, ingest_service=self._ingest_service(config, db_environment))
         except UbuntuInsightsStatusException as e:
             logger.info("Reconciliation process terminated early, status exception raised: %s", e)
             self.unit.status = e.status
@@ -239,29 +257,40 @@ class UbuntuInsightsCharm(ops.CharmBase):
             logger.info("%s", line)
         logger.info("Database migrations completed")
 
-    def _set_workload_version(self) -> None:
-        """Read the workload version from the web service binary."""
+    def _workload_version(self) -> str:
+        """Read the workload version from the web service binary.
+
+        Returns:
+            The workload version.
+
+        Raises:
+            UbuntuInsightsWaitingStatusException: If the workload version cannot be read.
+        """
         try:
             stdout, _ = self.container.exec(
                 ["/bin/ubuntu-insights-web-service", "version"], timeout=10
             ).wait_output()
         except ops.pebble.Error as e:
             logger.warning("Unable to read the workload version: %s", e)
-            return
+            raise UbuntuInsightsWaitingStatusException("Waiting for workload version") from e
 
         _, _, version = stdout.partition("\t")
         version = version.strip()
         if not version:
             logger.warning("Unable to parse the workload version from %r", stdout)
-            return
-        self.unit.set_workload_version(version)
+            raise UbuntuInsightsWaitingStatusException("Waiting for workload version")
+        return version
 
-    def _apply_layer(self, config: CharmConfig, ingest_environment: dict[str, str] | None) -> None:
-        """Apply the Pebble layer and converge the services to its desired run state.
+    def _apply_layer(
+        self, config: CharmConfig, ingest_service: ops.pebble.ServiceDict | None
+    ) -> None:
+        """Apply the Pebble layer and replan the services it defines.
 
         Args:
             config: The validated charm configuration.
-            ingest_environment: The ingest environment, or None when ingest is disabled.
+            ingest_service: The ingest service definition, or None to leave the ingest service
+                out of the layer. The layers already in the plan then keep defining it, so a
+                running ingest service is neither restarted nor stopped.
         """
         debug = "-vv" if config.debug else "-v"
         web_command = " ".join(
@@ -275,46 +304,22 @@ class UbuntuInsightsCharm(ops.CharmBase):
                 debug,
             ]
         ).strip()
-        ingest_command = " ".join(
-            [
-                "/bin/ubuntu-insights-ingest-service",
-                INGEST_ALLOWLIST_PATH,
-                f"--reports-dir={self.report_cache_path}",
-                f"--metrics-port={INGEST_PROMETHEUS_PORT}",
-                "--json-logs",
-                debug,
-            ]
-        ).strip()
 
-        ingest_service: ops.pebble.ServiceDict
-        if ingest_environment is None:
-            ingest_service = {
+        services: dict[str, ops.pebble.ServiceDict] = {
+            ServiceType.WEB.value: {
                 "override": "replace",
-                "summary": "ingest service",
-                "command": INGEST_PLACEHOLDER_COMMAND,
-                "startup": "disabled",
-            }
-        else:
-            ingest_service = {
-                "override": "replace",
-                "summary": "ingest service",
-                "command": ingest_command,
+                "summary": "web service",
+                "command": web_command,
                 "startup": "enabled",
-                "environment": ingest_environment,
-            }
+            },
+        }
+        if ingest_service is not None:
+            services[ServiceType.INGEST.value] = ingest_service
 
         layer: ops.pebble.LayerDict = {
             "summary": f"{APP_NAME} layer",
             "description": "pebble config layer for Ubuntu Insights server services",
-            "services": {
-                ServiceType.WEB.value: {
-                    "override": "replace",
-                    "summary": "web service",
-                    "command": web_command,
-                    "startup": "enabled",
-                },
-                ServiceType.INGEST.value: ingest_service,
-            },
+            "services": services,
             "checks": {
                 "web-service-ready": {
                     "override": "replace",
@@ -326,13 +331,42 @@ class UbuntuInsightsCharm(ops.CharmBase):
 
         self.container.add_layer(self.container.name, layer, combine=True)
         self.container.replan()
-        if ingest_environment is None:
-            plan = self.container.get_plan().services
-            if (
-                ServiceType.INGEST.value in plan
-                and self.container.get_service(ServiceType.INGEST.value).is_running()
-            ):
-                self.container.stop(ServiceType.INGEST.value)
+
+    def _ingest_service(
+        self, config: CharmConfig, environment: dict[str, str]
+    ) -> ops.pebble.ServiceDict:
+        """Return the ingest service definition for the given database environment.
+
+        Args:
+            config: The validated charm configuration.
+            environment: The database environment for the ingest service.
+        """
+        debug = "-vv" if config.debug else "-v"
+        return {
+            "override": "replace",
+            "summary": "ingest service",
+            "command": " ".join(
+                [
+                    "/bin/ubuntu-insights-ingest-service",
+                    INGEST_ALLOWLIST_PATH,
+                    f"--reports-dir={self.report_cache_path}",
+                    f"--metrics-port={INGEST_PROMETHEUS_PORT}",
+                    "--json-logs",
+                    debug,
+                ]
+            ).strip(),
+            "startup": "enabled",
+            "environment": environment,
+        }
+
+    def _stop_ingest(self) -> None:
+        """Stop the ingest service, which the stand-in definition may have restarted."""
+        plan = self.container.get_plan().services
+        if (
+            ServiceType.INGEST.value in plan
+            and self.container.get_service(ServiceType.INGEST.value).is_running()
+        ):
+            self.container.stop(ServiceType.INGEST.value)
 
     @property
     def report_cache_path(self) -> str:
