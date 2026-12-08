@@ -30,6 +30,7 @@ header:
     - ".trivyignore"
     - "CODEOWNERS"
     - "LICENSE"
+    - "THIRD_PARTY_NOTICES"
     - "trivy.yaml"
     - "pyproject.toml"
     - "zap_rules.tsv"
