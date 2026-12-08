@@ -7,9 +7,11 @@
 import dataclasses
 import json
 import logging
+import uuid
 from unittest.mock import patch
 
 import ops
+import psycopg
 import pytest
 from charms.data_platform_libs.v0.data_interfaces import (
     DatabaseCreatedEvent,
@@ -32,7 +34,6 @@ from relations.ubuntu_insights_replica import UbuntuInsightsReplica
 from tests.unit.conftest import MIGRATE_COMMAND, version_exec
 
 REPLICA_ENDPOINT = UbuntuInsightsReplica.RELATION_NAME
-MIGRATED_VERSION_KEY = UbuntuInsightsReplica.MIGRATED_VERSION_KEY
 REPORTS_CACHE_MOUNT_LOCATION = "/var/lib/ubuntu-insights/"
 APP_NAME = "ubuntu-insights-server-k8s"
 NGINX_ROUTE_RELATION = testing.Relation(endpoint="nginx-route", interface="nginx-route")
@@ -109,7 +110,7 @@ INGEST_COMMAND = (
 )
 
 
-def test_ready_state_converges_workload(ctx, ready_state):
+def test_ready_state_converges_workload(ctx, ready_state, mock_database):
     state_in = dataclasses.replace(
         ready_state,
         config={
@@ -162,9 +163,10 @@ def test_ready_state_converges_workload(ctx, ready_state):
     assert migrate_calls[0].environment == DB_ENVIRONMENT
     assert migrate_calls[0].timeout == 120
 
-    assert state_out.get_relations(REPLICA_ENDPOINT)[0].local_app_data == {
-        MIGRATED_VERSION_KEY: "1.0.0"
-    }
+    replica = state_out.get_relations(REPLICA_ENDPOINT)[0]
+    assert replica.local_app_data == {}
+    assert uuid.UUID(replica.local_unit_data["migrations-notice"])
+    assert mock_database.connection.commit.call_count == 1
     assert state_out.workload_version == "1.0.0"
     assert state_out.unit_status == testing.ActiveStatus()
 
@@ -429,7 +431,9 @@ def _failing_migration_state(state):
     return dataclasses.replace(state, containers={container})
 
 
-def test_failed_migration_blocks_and_does_not_start_ingest(ctx, ready_state):
+def test_failed_migration_blocks_and_leaves_the_migrated_version_untouched(
+    ctx, ready_state, mock_database
+):
     state_out = ctx.run(ctx.on.config_changed(), _failing_migration_state(ready_state))
 
     container = state_out.get_container(CONTAINER_NAME)
@@ -438,7 +442,161 @@ def test_failed_migration_blocks_and_does_not_start_ingest(ctx, ready_state):
     assert container.plan.services[ServiceType.WEB.value].startup == "enabled"
     assert container.service_statuses == {ServiceType.WEB.value: ops.pebble.ServiceStatus.ACTIVE}
     assert ServiceType.INGEST.value not in container.plan.services
-    assert state_out.get_relations(REPLICA_ENDPOINT)[0].local_app_data == {}
+    mock_database.connect.assert_not_called()
+    mock_database.cursor.execute.assert_not_called()
+    replica = state_out.get_relations(REPLICA_ENDPOINT)[0]
+    assert "migrations-notice" not in replica.local_unit_data
+
+
+def _migrate_calls(ctx):
+    return [args for args in ctx.exec_history[CONTAINER_NAME] if args.command == MIGRATE_COMMAND]
+
+
+def _without_replica_relation(state):
+    replica = state.get_relations(REPLICA_ENDPOINT)[0]
+    return dataclasses.replace(
+        state,
+        relations={relation for relation in state.relations if relation.id != replica.id},
+    )
+
+
+def test_migrated_version_sql_is_schema_qualified(ctx, ready_state, mock_database):
+    ctx.run(ctx.on.config_changed(), ready_state)
+
+    statements = [call.args[0] for call in mock_database.cursor.execute.call_args_list]
+    assert "CREATE SCHEMA IF NOT EXISTS ubuntu_insights_charm" in statements
+    assert (
+        "CREATE TABLE IF NOT EXISTS ubuntu_insights_charm.migrated_version "
+        "(id SMALLINT PRIMARY KEY CHECK (id = 1), version TEXT NOT NULL)"
+    ) in statements
+    upsert = mock_database.cursor.execute.call_args_list[-1]
+    assert "INSERT INTO ubuntu_insights_charm.migrated_version" in upsert.args[0]
+    assert "ON CONFLICT (id) DO UPDATE" in upsert.args[0]
+    assert upsert.args[1] == ("1.0.0",)
+    mock_database.connection.commit.assert_called_once()
+    mock_database.connection.rollback.assert_not_called()
+
+
+def test_migrated_version_write_rolls_back_on_error(ctx, ready_state, mock_database):
+    mock_database.cursor.execute.side_effect = psycopg.errors.InternalError("write failed")
+
+    with pytest.raises(Exception, match="write failed"):
+        ctx.run(ctx.on.config_changed(), ready_state)
+
+    mock_database.connection.rollback.assert_called_once()
+    mock_database.connection.commit.assert_not_called()
+
+
+def test_marker_write_connection_failure_waits_for_database_connection(
+    ctx, ready_state, mock_database
+):
+    mock_database.connect.side_effect = psycopg.OperationalError("unreachable")
+
+    state_out = ctx.run(ctx.on.config_changed(), ready_state)
+
+    container = state_out.get_container(CONTAINER_NAME)
+    assert state_out.unit_status == testing.WaitingStatus("Waiting for database connection")
+    assert ServiceType.INGEST.value not in container.plan.services
+    assert container.service_statuses == {ServiceType.WEB.value: ops.pebble.ServiceStatus.ACTIVE}
+    assert mock_database.connect.call_count == 3
+    replica = state_out.get_relations(REPLICA_ENDPOINT)[0]
+    assert "migrations-notice" not in replica.local_unit_data
+
+
+def test_leader_writes_a_fresh_migrations_notice_on_every_reconcile(ctx, ready_state):
+    first = ctx.run(ctx.on.config_changed(), ready_state)
+    first_notice = first.get_relations(REPLICA_ENDPOINT)[0].local_unit_data["migrations-notice"]
+
+    second = ctx.run(ctx.on.config_changed(), first)
+    second_notice = second.get_relations(REPLICA_ENDPOINT)[0].local_unit_data["migrations-notice"]
+
+    assert uuid.UUID(first_notice)
+    assert uuid.UUID(second_notice)
+    assert first_notice != second_notice
+
+
+def test_leader_without_replica_relation_waits(ctx, ready_state, mock_database):
+    state_in = _without_replica_relation(ready_state)
+
+    state_out = ctx.run(ctx.on.config_changed(), state_in)
+
+    container = state_out.get_container(CONTAINER_NAME)
+    assert state_out.unit_status == testing.WaitingStatus("Waiting for replica relation")
+    assert ServiceType.INGEST.value not in container.plan.services
+    assert len(_migrate_calls(ctx)) == 1
+    mock_database.connection.commit.assert_called_once()
+
+
+def test_follower_does_not_need_the_replica_relation(ctx, ready_state, mock_database):
+    mock_database.cursor.fetchone.return_value = ("1.0.0",)
+    state_in = dataclasses.replace(_without_replica_relation(ready_state), leader=False)
+
+    state_out = ctx.run(ctx.on.config_changed(), state_in)
+
+    container = state_out.get_container(CONTAINER_NAME)
+    assert state_out.unit_status == testing.ActiveStatus()
+    assert container.service_statuses[ServiceType.INGEST.value] == ops.pebble.ServiceStatus.ACTIVE
+    assert not _migrate_calls(ctx)
+
+
+def test_followers_never_run_migrate(ctx, ready_state, mock_database):
+    mock_database.cursor.fetchone.return_value = ("1.0.0",)
+
+    ctx.run(ctx.on.config_changed(), dataclasses.replace(ready_state, leader=False))
+
+    assert not _migrate_calls(ctx)
+
+
+def test_follower_with_matching_migrated_version_starts_ingest(ctx, ready_state, mock_database):
+    mock_database.cursor.fetchone.return_value = ("1.0.0",)
+
+    state_out = ctx.run(ctx.on.config_changed(), dataclasses.replace(ready_state, leader=False))
+
+    container = state_out.get_container(CONTAINER_NAME)
+    assert state_out.unit_status == testing.ActiveStatus()
+    assert container.service_statuses[ServiceType.INGEST.value] == ops.pebble.ServiceStatus.ACTIVE
+    mock_database.cursor.execute.assert_called_once_with(
+        "SELECT version FROM ubuntu_insights_charm.migrated_version WHERE id = 1"
+    )
+    assert not _migrate_calls(ctx)
+
+
+@pytest.mark.parametrize(
+    ("row", "error"),
+    [
+        pytest.param(("0.9.0",), None, id="mismatched-version"),
+        pytest.param(None, None, id="missing-row"),
+        pytest.param(None, psycopg.errors.UndefinedTable, id="missing-table"),
+        pytest.param(None, psycopg.errors.InvalidSchemaName, id="missing-schema"),
+    ],
+)
+def test_follower_without_a_current_migrated_version_waits(
+    ctx, ready_state, mock_database, row, error
+):
+    mock_database.cursor.fetchone.return_value = row
+    if error is not None:
+        mock_database.cursor.execute.side_effect = error("missing")
+
+    state_out = ctx.run(ctx.on.config_changed(), dataclasses.replace(ready_state, leader=False))
+
+    container = state_out.get_container(CONTAINER_NAME)
+    assert state_out.unit_status == testing.WaitingStatus("Waiting for leader to run migrations")
+    assert ServiceType.INGEST.value not in container.plan.services
+    assert not _migrate_calls(ctx)
+
+
+def test_follower_database_connection_failure_waits_for_database_connection(
+    ctx, ready_state, mock_database
+):
+    mock_database.connect.side_effect = psycopg.OperationalError("unreachable")
+
+    state_out = ctx.run(ctx.on.config_changed(), dataclasses.replace(ready_state, leader=False))
+
+    container = state_out.get_container(CONTAINER_NAME)
+    assert state_out.unit_status == testing.WaitingStatus("Waiting for database connection")
+    assert ServiceType.INGEST.value not in container.plan.services
+    assert mock_database.connect.call_count == 3
+    assert not _migrate_calls(ctx)
 
 
 def test_failed_migration_leaves_a_running_ingest_service_alone(ctx, running_ingest_state):

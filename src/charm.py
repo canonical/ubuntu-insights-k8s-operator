@@ -10,6 +10,7 @@ import typing
 from enum import Enum
 
 import ops
+import psycopg
 from charmlibs import pathops
 from charms.grafana_k8s.v0.grafana_dashboard import GrafanaDashboardProvider
 from charms.loki_k8s.v1.loki_push_api import LogForwarder
@@ -162,9 +163,7 @@ class UbuntuInsightsCharm(ops.CharmBase):
             # A replan starts the ingest service, so nothing is replanned until the migrations
             # have run. A running ingest service is left alone: the migrations ran at some point.
             try:
-                self._replica.reconcile_migrations(
-                    workload_version, lambda: self._run_migrations(db_environment)
-                )
+                self._reconcile_migrations(db_environment, workload_version)
             except UbuntuInsightsStatusException:
                 self._apply_layer(config, ingest_service=None)
                 raise
@@ -256,6 +255,75 @@ class UbuntuInsightsCharm(ops.CharmBase):
         for line in stdout.splitlines():
             logger.info("%s", line)
         logger.info("Database migrations completed")
+
+    def _reconcile_migrations(self, db_environment: dict[str, str], workload_version: str) -> None:
+        """Run the leader's migrations, or gate a follower's ingest on the Migrated version.
+
+        Args:
+            db_environment: The database environment for the ingest service.
+            workload_version: The workload version running on this unit.
+
+        Raises:
+            UbuntuInsightsBlockedStatusException: If the leader's migration fails or times out.
+            UbuntuInsightsWaitingStatusException: If the database is unreachable, the Migrated
+                version is not current, or the replica relation is missing.
+        """
+        try:
+            if self.unit.is_leader():
+                self._run_migrations(db_environment)
+                self._write_migrated_version(workload_version)
+                self._replica.notify_migrated()
+                return
+
+            if self._read_migrated_version() != workload_version:
+                raise UbuntuInsightsWaitingStatusException("Waiting for leader to run migrations")
+        except psycopg.OperationalError as e:
+            logger.warning("Unable to reach the database: %s", e)
+            raise UbuntuInsightsWaitingStatusException("Waiting for database connection") from e
+
+    def _read_migrated_version(self) -> str | None:
+        """Read the Migrated version, treating a missing schema or table as unset.
+
+        Returns:
+            The recorded Migrated version, or None if the marker is not there yet.
+        """
+        with self._database.connect() as connection:
+            try:
+                with connection.cursor() as cursor:
+                    cursor.execute(
+                        "SELECT version FROM ubuntu_insights_charm.migrated_version WHERE id = 1"
+                    )
+                    row = cursor.fetchone()
+            except (psycopg.errors.InvalidSchemaName, psycopg.errors.UndefinedTable):
+                logger.info("The Migrated version is not recorded yet")
+                return None
+        return row[0] if row else None
+
+    def _write_migrated_version(self, workload_version: str) -> None:
+        """Record the Migrated version in one transaction.
+
+        Args:
+            workload_version: The workload version whose migrations just ran.
+        """
+        with self._database.connect() as connection:
+            try:
+                with connection.cursor() as cursor:
+                    cursor.execute("CREATE SCHEMA IF NOT EXISTS ubuntu_insights_charm")
+                    cursor.execute(
+                        "CREATE TABLE IF NOT EXISTS ubuntu_insights_charm.migrated_version ("
+                        "id SMALLINT PRIMARY KEY CHECK (id = 1), "
+                        "version TEXT NOT NULL)"
+                    )
+                    cursor.execute(
+                        "INSERT INTO ubuntu_insights_charm.migrated_version (id, version) "
+                        "VALUES (1, %s) "
+                        "ON CONFLICT (id) DO UPDATE SET version = EXCLUDED.version",
+                        (workload_version,),
+                    )
+                connection.commit()
+            except Exception:
+                connection.rollback()
+                raise
 
     def _workload_version(self) -> str:
         """Read the workload version from the web service binary.

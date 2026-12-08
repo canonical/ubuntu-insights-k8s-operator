@@ -4,12 +4,14 @@
 """Shared input-state fixtures for the unit tests."""
 
 import dataclasses
+from unittest.mock import MagicMock, patch
 
 import ops
 import pytest
 from ops import testing
 
 from charm import CONTAINER_NAME, MIGRATIONS_PATH, UbuntuInsightsCharm
+from relations.database import DatabaseHandler
 from relations.ubuntu_insights_replica import UbuntuInsightsReplica
 
 DATABASE_RELATION = testing.Relation(
@@ -47,6 +49,28 @@ def version_exec(
 
 def _container(*execs: testing.Exec) -> testing.Container:
     return testing.Container(name=CONTAINER_NAME, can_connect=True, execs=execs)
+
+
+@dataclasses.dataclass
+class MockDatabase:
+    """The mocked psycopg boundary and the objects it hands to the charm."""
+
+    connect: MagicMock
+    connection: MagicMock
+    cursor: MagicMock
+
+
+@pytest.fixture(autouse=True)
+def mock_database():
+    """Replace psycopg's connection boundary for every unit test."""
+    connection = MagicMock()
+    cursor = connection.cursor.return_value.__enter__.return_value
+    cursor.fetchone.return_value = None
+    with (
+        patch("psycopg.connect", return_value=connection) as connect,
+        patch.object(DatabaseHandler._connect.retry, "sleep"),
+    ):
+        yield MockDatabase(connect=connect, connection=connection, cursor=cursor)
 
 
 @pytest.fixture

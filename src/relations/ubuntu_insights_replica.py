@@ -1,9 +1,9 @@
 # Copyright 2026 Canonical Ltd.
 # See LICENSE file for licensing details.
 
-"""Replica relation coordination for database migrations."""
+"""Replica relation wake-up after database migrations."""
 
-from collections.abc import Callable
+import uuid
 
 import ops
 
@@ -11,13 +11,13 @@ from exceptions import UbuntuInsightsWaitingStatusException
 
 
 class UbuntuInsightsReplica(ops.Object):
-    """Coordinate database migrations through the replica relation."""
+    """Wake the other units through the replica relation after migrations."""
 
     RELATION_NAME = "ubuntu-insights-replica"
-    MIGRATED_VERSION_KEY = "migrated-version"
+    MIGRATIONS_NOTICE_KEY = "migrations-notice"
 
     def __init__(self, charm: ops.CharmBase):
-        """Initialize the replica relation coordinator.
+        """Initialize the replica relation notifier.
 
         Args:
             charm: The parent charm.
@@ -25,28 +25,17 @@ class UbuntuInsightsReplica(ops.Object):
         super().__init__(charm, "ubuntu-insights-replica-observer")
         self._charm = charm
 
-    def reconcile_migrations(
-        self, workload_version: str, run_migrations: Callable[[], None]
-    ) -> None:
-        """Run migrations on the leader, or wait for their record on other units.
+    def notify_migrated(self) -> None:
+        """Write a fresh wake-up value to this unit's databag.
 
-        Args:
-            workload_version: The workload version running on this unit.
-            run_migrations: Run the database migrations.
+        The value is never read. Changing it fires `relation-changed` on the other units,
+        but not on the writing unit.
 
         Raises:
-            UbuntuInsightsWaitingStatusException: If the replica relation is unavailable, or this
-                unit is not the leader and its workload version has not been migrated yet.
+            UbuntuInsightsWaitingStatusException: If the replica relation is unavailable.
         """
-        if self._charm.unit.is_leader():
-            run_migrations()
-            app_data = self._relation().data[self._charm.app]
-            app_data[self.MIGRATED_VERSION_KEY] = workload_version
-            return
-
-        app_data = self._relation().data[self._charm.app]
-        if app_data.get(self.MIGRATED_VERSION_KEY) != workload_version:
-            raise UbuntuInsightsWaitingStatusException("Waiting for leader to run migrations")
+        relation = self._relation()
+        relation.data[self._charm.unit][self.MIGRATIONS_NOTICE_KEY] = str(uuid.uuid4())
 
     def _relation(self) -> ops.Relation:
         """Return the replica relation.
