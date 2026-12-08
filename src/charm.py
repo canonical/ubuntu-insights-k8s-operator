@@ -126,9 +126,11 @@ class UbuntuInsightsCharm(ops.CharmBase):
             self.on.leader_elected,
             self.on.start,
             self.on.ubuntu_insights_server_pebble_ready,
+            self.on.reports_cache_storage_attached,
             self.on[DATABASE_RELATION_NAME].relation_changed,
             self.on[DATABASE_RELATION_NAME].relation_broken,
             self.on[NGINX_ROUTE_RELATION_NAME].relation_changed,
+            self.on[UbuntuInsightsReplica.RELATION_NAME].relation_created,
             self.on[UbuntuInsightsReplica.RELATION_NAME].relation_changed,
             self.on.secret_changed,
             self._database.database.on.database_created,
@@ -136,14 +138,14 @@ class UbuntuInsightsCharm(ops.CharmBase):
         ):
             self.framework.observe(event, self._reconcile)
 
-    def _reconcile(self, _event: ops.EventBase) -> None:
+    def _reconcile(self, event: ops.EventBase) -> None:
         """Move the unit toward the desired workload state.
 
         Args:
-            _event (ops.EventBase): The event that triggered the reconciliation.
+            event (ops.EventBase): The event that triggered the reconciliation.
         """
         self.unit.status = ops.MaintenanceStatus("Reconciling charm state")
-        logger.info("Starting reconciliation due to event: %s", _event)
+        logger.info("Starting reconciliation due to event: %s", event)
 
         try:
             self.unit.set_ports(WEB_PORT)
@@ -160,17 +162,19 @@ class UbuntuInsightsCharm(ops.CharmBase):
                 self._apply_layer(config, ingest_service=INGEST_PLACEHOLDER_SERVICE)
                 self._stop_ingest()
                 raise
-            # A replan starts the ingest service, so nothing is replanned until the migrations
-            # have run. A running ingest service is left alone: the migrations ran at some point.
+            # A replan starts the ingest service, so the ingest service is left out of the layer
+            # until the migrations have run.
             try:
                 self._reconcile_migrations(db_environment, workload_version)
             except UbuntuInsightsStatusException:
-                self._apply_layer(config, ingest_service=None)
+                self._apply_layer_without_starting_ingest(config)
                 raise
             self._apply_layer(config, ingest_service=self._ingest_service(config, db_environment))
         except UbuntuInsightsStatusException as e:
             logger.info("Reconciliation process terminated early, status exception raised: %s", e)
             self.unit.status = e.status
+            if e.defer:
+                event.defer()
             return
         except CharmConfigInvalidError as e:
             logger.info(
@@ -266,7 +270,8 @@ class UbuntuInsightsCharm(ops.CharmBase):
         Raises:
             UbuntuInsightsBlockedStatusException: If the leader's migration fails or times out.
             UbuntuInsightsWaitingStatusException: If the database is unreachable, the Migrated
-                version is not current, or the replica relation is missing.
+                version is not current, or the replica relation is missing. The event is
+                deferred only while the database is unreachable.
         """
         try:
             if self.unit.is_leader():
@@ -279,7 +284,9 @@ class UbuntuInsightsCharm(ops.CharmBase):
                 raise UbuntuInsightsWaitingStatusException("Waiting for leader to run migrations")
         except psycopg.OperationalError as e:
             logger.warning("Unable to reach the database: %s", e)
-            raise UbuntuInsightsWaitingStatusException("Waiting for database connection") from e
+            raise UbuntuInsightsWaitingStatusException(
+                "Waiting for database connection", defer=True
+            ) from e
 
     def _read_migrated_version(self) -> str | None:
         """Read the Migrated version, treating a missing schema or table as unset.
@@ -400,6 +407,21 @@ class UbuntuInsightsCharm(ops.CharmBase):
         self.container.add_layer(self.container.name, layer, combine=True)
         self.container.replan()
 
+    def _apply_layer_without_starting_ingest(self, config: CharmConfig) -> None:
+        """Replan the web service while the ingest service waits for the migrations.
+
+        A replan starts every service with startup enabled, so an ingest service that was
+        stopped is stopped again. One that was running is left alone: the migrations ran at
+        some point.
+
+        Args:
+            config: The validated charm configuration.
+        """
+        ingest_was_running = self._ingest_is_running()
+        self._apply_layer(config, ingest_service=None)
+        if not ingest_was_running:
+            self._stop_ingest()
+
     def _ingest_service(
         self, config: CharmConfig, environment: dict[str, str]
     ) -> ops.pebble.ServiceDict:
@@ -427,13 +449,15 @@ class UbuntuInsightsCharm(ops.CharmBase):
             "environment": environment,
         }
 
+    def _ingest_is_running(self) -> bool:
+        """Return whether the plan defines an ingest service that is running."""
+        if ServiceType.INGEST.value not in self.container.get_plan().services:
+            return False
+        return self.container.get_service(ServiceType.INGEST.value).is_running()
+
     def _stop_ingest(self) -> None:
-        """Stop the ingest service, which the stand-in definition may have restarted."""
-        plan = self.container.get_plan().services
-        if (
-            ServiceType.INGEST.value in plan
-            and self.container.get_service(ServiceType.INGEST.value).is_running()
-        ):
+        """Stop the ingest service if it is running."""
+        if self._ingest_is_running():
             self.container.stop(ServiceType.INGEST.value)
 
     @property

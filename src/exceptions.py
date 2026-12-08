@@ -11,16 +11,23 @@ class UbuntuInsightsStatusException(Exception):  # noqa: N818
 
     The base class cannot be instantiated; subclasses supply the status type that
     reconcile assigns to the unit.
+
+    Attributes:
+        status: The status that reconcile assigns to the unit.
+        defer: Whether reconcile defers the event it was handling. That retries the
+            reconciliation when the next hook arrives, for conditions whose end does not
+            emit an event of its own.
     """
 
     # This signals early termination of reconcile, not an error.
     _status_class: type[ops.StatusBase] = ops.StatusBase
 
-    def __init__(self, message: str):
+    def __init__(self, message: str, *, defer: bool = False):
         """Initialize the exception and the status it carries.
 
         Args:
             message: The status message.
+            defer: Whether reconcile defers the event it was handling.
 
         Raises:
             TypeError: If the base class is instantiated directly.
@@ -29,6 +36,7 @@ class UbuntuInsightsStatusException(Exception):  # noqa: N818
             raise TypeError("instantiate a subclass")
         super().__init__(message)
         self.status = self._status_class(message)
+        self.defer = defer
 
 
 class UbuntuInsightsBlockedStatusException(UbuntuInsightsStatusException):

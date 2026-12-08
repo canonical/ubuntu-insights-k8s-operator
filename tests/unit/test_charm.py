@@ -57,15 +57,17 @@ def test_reconcile_is_bound_to_exactly_the_routed_events(ctx, ready_state):
         ("leader_elected", ops.LeaderElectedEvent),
         ("start", ops.StartEvent),
         ("ubuntu_insights_server_pebble_ready", ops.PebbleReadyEvent),
+        ("reports_cache_storage_attached", ops.StorageAttachedEvent),
         ("database_relation_changed", ops.RelationChangedEvent),
         ("database_relation_broken", ops.RelationBrokenEvent),
         ("nginx_route_relation_changed", ops.RelationChangedEvent),
         ("secret_changed", ops.SecretChangedEvent),
         ("database_created", DatabaseCreatedEvent),
         ("endpoints_changed", DatabaseEndpointsChangedEvent),
+        ("ubuntu_insights_replica_relation_created", ops.RelationCreatedEvent),
         ("ubuntu_insights_replica_relation_changed", ops.RelationChangedEvent),
     }
-    assert len(observed) == 12
+    assert len(observed) == 14
 
 
 def test_invalid_config_blocks_and_does_not_publish_route(ctx, ready_state):
@@ -346,6 +348,8 @@ def test_database_without_data_waits(ctx, ready_state):
     state_out = ctx.run(ctx.on.config_changed(), state_in)
 
     assert state_out.unit_status == testing.WaitingStatus("Waiting for database")
+    # The database relation's own events wake the unit, so the event is not deferred.
+    assert state_out.deferred == []
 
 
 def test_ingest_is_stopped_without_database_relation(ctx, running_ingest_state):
@@ -503,6 +507,7 @@ def test_migrated_version_write_connection_failure_waits_for_database_connection
     assert mock_database.connect.call_count == 3
     replica = state_out.get_relations(REPLICA_ENDPOINT)[0]
     assert "migrations-notice" not in replica.local_unit_data
+    assert len(state_out.deferred) == 1
 
 
 def test_migrated_version_write_connection_failure_leaves_a_running_ingest_service_alone(
@@ -557,6 +562,23 @@ def test_leader_without_replica_relation_waits(ctx, ready_state, mock_database):
     assert ServiceType.INGEST.value not in container.plan.services
     assert len(_migrate_calls(ctx)) == 1
     mock_database.connection.commit.assert_called_once()
+
+
+def test_peer_relation_creation_resumes_a_leader_waiting_for_it(ctx, ready_state, mock_database):
+    """On a single-unit application no other unit writes to the relation, so it reconciles."""
+    state_out = ctx.run(ctx.on.config_changed(), _without_replica_relation(ready_state))
+    assert state_out.unit_status == testing.WaitingStatus("Waiting for replica relation")
+
+    replica = testing.PeerRelation(endpoint=REPLICA_ENDPOINT, interface="ubuntu-insights-replica")
+    state_out = ctx.run(
+        ctx.on.relation_created(replica),
+        dataclasses.replace(state_out, relations=state_out.relations | {replica}),
+    )
+
+    container = state_out.get_container(CONTAINER_NAME)
+    assert state_out.unit_status == testing.ActiveStatus()
+    assert container.service_statuses[ServiceType.INGEST.value] == ops.pebble.ServiceStatus.ACTIVE
+    assert uuid.UUID(state_out.get_relation(replica.id).local_unit_data["migrations-notice"])
 
 
 def test_follower_does_not_need_the_replica_relation(ctx, ready_state, mock_database):
@@ -644,6 +666,78 @@ def test_follower_database_connection_failure_waits_for_database_connection(
     assert ServiceType.INGEST.value not in container.plan.services
     assert mock_database.connect.call_count == 3
     assert not _migrate_calls(ctx)
+    assert len(state_out.deferred) == 1
+
+
+def test_database_connection_recovery_is_retried_on_the_next_hook(ctx, ready_state, mock_database):
+    """No event announces that the database is reachable again, so the failed one is deferred.
+
+    The deferred handler runs before the next hook's event, which Juju guarantees with its
+    periodic update-status. The charm does not observe update-status itself.
+    """
+    mock_database.connect.side_effect = psycopg.OperationalError("unreachable")
+    state_out = ctx.run(ctx.on.config_changed(), dataclasses.replace(ready_state, leader=False))
+    assert len(state_out.deferred) == 1
+
+    mock_database.connect.side_effect = None
+    mock_database.cursor.fetchone.return_value = ("1.0.0",)
+    state_out = ctx.run(ctx.on.update_status(), state_out)
+
+    container = state_out.get_container(CONTAINER_NAME)
+    assert state_out.unit_status == testing.ActiveStatus()
+    assert container.service_statuses[ServiceType.INGEST.value] == ops.pebble.ServiceStatus.ACTIVE
+    assert state_out.deferred == []
+    assert not _migrate_calls(ctx)
+
+
+@pytest.mark.parametrize(
+    "ingest_status", [ops.pebble.ServiceStatus.INACTIVE, ops.pebble.ServiceStatus.ACTIVE]
+)
+def test_ingest_keeps_its_state_while_migrations_are_gated(
+    ctx, ready_state, mock_database, ingest_status
+):
+    """A replan starts every service with startup enabled, so a stopped ingest is stopped again.
+
+    One that was running is left alone: the migrations ran at some point.
+    """
+    real_stop = ops.Container.stop
+    stopped = []
+
+    def recording_stop(container, *service_names, **kwargs):
+        stopped.extend(service_names)
+        return real_stop(container, *service_names, **kwargs)
+
+    ingest_layer = ops.pebble.Layer(
+        {
+            "summary": "ubuntu-insights layer",
+            "services": {
+                ServiceType.INGEST.value: {
+                    "override": "replace",
+                    "summary": "ingest service",
+                    "command": INGEST_COMMAND,
+                    "startup": "enabled",
+                },
+            },
+        }
+    )
+    container = dataclasses.replace(
+        ready_state.get_container(CONTAINER_NAME),
+        layers={"ubuntu-insights-server": ingest_layer},
+        service_statuses={ServiceType.INGEST.value: ingest_status},
+    )
+    mock_database.cursor.fetchone.return_value = ("0.9.0",)
+    state_in = dataclasses.replace(ready_state, containers={container}, leader=False)
+
+    with patch.object(ops.Container, "stop", recording_stop):
+        state_out = ctx.run(ctx.on.config_changed(), state_in)
+
+    container = state_out.get_container(CONTAINER_NAME)
+    assert state_out.unit_status == testing.WaitingStatus("Waiting for leader to run migrations")
+    assert container.service_statuses[ServiceType.INGEST.value] == ingest_status
+    assert container.plan.services[ServiceType.INGEST.value].startup == "enabled"
+    assert container.service_statuses[ServiceType.WEB.value] == ops.pebble.ServiceStatus.ACTIVE
+    expected_stops = [] if ingest_status == ops.pebble.ServiceStatus.ACTIVE else ["ingest-service"]
+    assert stopped == expected_stops
 
 
 def test_failed_migration_leaves_a_running_ingest_service_alone(ctx, running_ingest_state):
@@ -746,6 +840,22 @@ def test_no_storage_waits_and_adds_no_layer(ctx, ready_state):
     container = state_out.get_container(CONTAINER_NAME)
     assert state_out.unit_status == testing.WaitingStatus("Waiting for reports-cache storage")
     assert container.layers == {}
+
+
+def test_storage_attachment_resumes_a_unit_waiting_for_storage(ctx, ready_state):
+    """No other event is guaranteed after the storage is attached, so it reconciles."""
+    state_out = ctx.run(ctx.on.config_changed(), dataclasses.replace(ready_state, storages=set()))
+    assert state_out.unit_status == testing.WaitingStatus("Waiting for reports-cache storage")
+
+    storage = testing.Storage("reports-cache")
+    state_out = ctx.run(
+        ctx.on.storage_attached(storage),
+        dataclasses.replace(state_out, storages={storage}),
+    )
+
+    container = state_out.get_container(CONTAINER_NAME)
+    assert state_out.unit_status == testing.ActiveStatus()
+    assert container.service_statuses[ServiceType.INGEST.value] == ops.pebble.ServiceStatus.ACTIVE
 
 
 def test_unreachable_pebble_waits(ctx, ready_state):

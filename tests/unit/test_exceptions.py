@@ -33,6 +33,15 @@ def test_status_exception_sets_matching_status(exception_class, status_class):
     assert error.status.message == message
 
 
+@pytest.mark.parametrize(
+    "exception_class",
+    [UbuntuInsightsBlockedStatusException, UbuntuInsightsWaitingStatusException],
+)
+def test_status_exception_defers_only_on_request(exception_class):
+    assert not exception_class("waiting").defer
+    assert exception_class("waiting", defer=True).defer
+
+
 def test_charm_config_invalid_error_keeps_message():
     message = "Invalid config: external-hostname"
 
