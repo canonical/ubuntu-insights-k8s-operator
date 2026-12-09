@@ -4,6 +4,10 @@
 # AI harnesses
 opencode.jsonc
 
+# APM (installed from apm.yml / apm.lock.yaml)
+.agents/skills/
+apm_modules/
+
 # Python
 .venv
 __pycache__

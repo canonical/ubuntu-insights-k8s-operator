@@ -35,4 +35,6 @@ header:
     - "lib/**"
     - "**/*.md.j2"
     - "uv.lock"
+    - "apm.yml"
+    - "apm.lock.yaml"
   comment: on-failure
