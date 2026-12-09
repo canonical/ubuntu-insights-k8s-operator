@@ -23,6 +23,7 @@
             "matchManagers": [
                 "apm"
             ],
+            "groupName": "agent skills",
             "automerge": false
         },
         {
