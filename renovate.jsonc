@@ -19,6 +19,13 @@
             ]
         },
         {
+            // Agent skills change agent behaviour; review them rather than automerge.
+            "matchManagers": [
+                "apm"
+            ],
+            "automerge": false
+        },
+        {
             "groupName": "ubuntu-insights rockcraft version sync",
             "groupSlug": "ubuntu-insights-rockcraft-version-sync",
             "semanticCommitScope": "ubuntu-insights",

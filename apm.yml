@@ -1,0 +1,35 @@
+name: ubuntu-insights-k8s-operator
+version: 0.0.0
+targets: [opencode, copilot]
+dependencies:
+  apm:
+    - git: mattpocock/skills
+      ref: 1f8d61cb8488f474a657391d7d7bdb78a36642d7
+      skills:
+        - ask-matt
+        - code-review
+        - codebase-design
+        - diagnosing-bugs
+        - domain-modeling
+        - grill-me
+        - grill-with-docs
+        - grilling
+        - handoff
+        - implement
+        - implement-spec
+        - improve-codebase-architecture
+        - pr
+        - prototype
+        - research
+        - retro
+        - setup-matt-pocock-skills
+        - tdd
+        - teach
+        - to-questionnaire
+        - to-spec
+        - to-tickets
+        - triage
+        - wait-what
+        - wayfinder
+        - wizard
+        - writing-for-agents

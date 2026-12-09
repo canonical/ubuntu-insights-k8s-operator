@@ -23,6 +23,8 @@ Order-dependent and needs built artifacts and a Juju model; run the whole file w
 
 ## Agent skills
 
+Third-party skills are declared in `apm.yml` and installed into `.agents/skills/` by `apm install`; never edit `.agents/skills/` by hand.
+
 ### Issue tracker
 
 Issues are tracked as local markdown files under `.scratch/`. See `docs/agents/issue-tracker.md`.
