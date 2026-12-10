@@ -1,0 +1,33 @@
+name: Copilot Setup Steps
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - .github/workflows/copilot-setup-steps.yml
+      - apm.yml
+      - apm.lock.yaml
+  pull_request:
+    paths:
+      - .github/workflows/copilot-setup-steps.yml
+      - apm.yml
+      - apm.lock.yaml
+
+jobs:
+  # The job must be named copilot-setup-steps or Copilot will not pick it up.
+  copilot-setup-steps:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+
+      - name: Read APM version from lockfile
+        id: apm
+        run: echo "version=$(yq '.apm_version' apm.lock.yaml)" >> "$GITHUB_OUTPUT"
+
+      - name: Install agent skills
+        uses: microsoft/apm-action@v1
+        with:
+          apm-version: ${{ steps.apm.outputs.version }}
