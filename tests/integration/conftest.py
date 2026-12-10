@@ -9,6 +9,8 @@ import jubilant
 import pytest
 import yaml
 
+from charm import WEB_PORT
+
 logger = logging.getLogger(__name__)
 
 
@@ -85,12 +87,9 @@ def app(
 @pytest.fixture(scope="module")
 def insights_address(app: str, juju: jubilant.Juju):
     """Fixture to get the address of the Ubuntu Insights web service."""
-    port = juju.config(app)["web-port"]
-    assert type(port) is int
-
     status = juju.status()
     app_ip = status.apps[app].address
-    return f"http://{app_ip}:{port}"
+    return f"http://{app_ip}:{WEB_PORT}"
 
 
 @pytest.fixture(scope="session")

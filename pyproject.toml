@@ -1,14 +1,41 @@
 [project]
 name = "ubuntu-insights-k8s-operator"
 dynamic = ["version"]
-requires-python = ">=3.10"
+requires-python = ">=3.12"
 
 # Required group: these are all dependencies required to run the charm.
-dependencies = ["ops==3.10.0", "requests==2.34.2", "cosl==1.12.1"]
+dependencies = [
+    "ops==3.10.0",
+    "cosl==1.12.1",
+    "pydantic==2.14.4",
+    "charmlibs-pathops==1.4.1",
+    "psycopg[binary]==3.3.9",
+    "tenacity==9.2.1",
+]
 
-# Required group: these are all dependencies required to run all the charm's tests.
+# Required group: the tools each tox environment installs, and the test umbrella group.
 [dependency-groups]
-test = ["ops[testing]", "jubilant==1.15.0", "pytest", "coverage[toml]"]
+fmt = ["ruff"]
+lint = ["ruff", "codespell"]
+unit = ["pytest", "coverage[toml]", "ops[testing]"]
+coverage-report = ["coverage[toml]"]
+static = ["pyright", "ops[testing]"]
+# Required group: everything the integration tests need.
+integration = [
+    "pytest",
+    "jubilant==1.15.0",
+    "requests==2.34.2",
+    "opcli @ git+https://github.com/canonical/charm-ci.git@v1.0.1",
+]
+# Required group: everything needed for local development.
+test = [
+    { include-group = "fmt" },
+    { include-group = "lint" },
+    { include-group = "unit" },
+    { include-group = "coverage-report" },
+    { include-group = "static" },
+    { include-group = "integration" },
+]
 
 [[tool.uv.index]]
 name = "pypi"
@@ -60,7 +87,6 @@ include = ["src/"]
 extraPaths = ["lib", "./src"]
 ignore = [
     "lib/charms/data_platform_libs/",
-    "lib/charms/rolling_ops/",
     "lib/charms/grafana_k8s/",
     "lib/charms/loki_k8s/",
     "lib/charms/prometheus_k8s/",
