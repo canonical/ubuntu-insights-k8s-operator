@@ -77,6 +77,14 @@ You can create an environment for development with [`uv`](https://docs.astral.sh
 uv sync --group test
 ```
 
+Agent skills are declared in `apm.yml` and pinned in `apm.lock.yaml`. To use them, install [APM](https://microsoft.github.io/apm/getting-started/installation/) (for example `uv tool install apm-cli`) and run:
+
+```bash
+apm install
+```
+
+This writes the skills to `.agents/skills/`, which is not committed.
+
 ### Building the rock and charm
 
 Use [Rockcraft](https://documentation.ubuntu.com/rockcraft/en/latest/) to create an OCI image for the Ubuntu Insights services, and then upload the image to the MicroK8s registry which stores OCI archives so they can be downloaded and deployed.

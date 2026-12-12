@@ -11,6 +11,7 @@ header:
   paths:
     - "**"
   paths-ignore:
+    - "AGENTS.md"
     - ".github/**"
     - "**/.gitkeep"
     - "**/*.cfg"
@@ -34,4 +35,6 @@ header:
     - "lib/**"
     - "**/*.md.j2"
     - "uv.lock"
+    - "apm.yml"
+    - "apm.lock.yaml"
   comment: on-failure
